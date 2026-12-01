@@ -57,17 +57,19 @@ const messages = {
 const timestamp = () => new Date().toISOString();
 const positive = n => Number.isFinite(n) && n > 0 ? n : 0;
 
-export function createUpdater({ app, net, request, notify, prepareQuit, showInstallError, currentVersion, owner, repo, nativeUpdater, platform = process.platform, arch = process.arch }) {
+export function createUpdater({ app, net, request, notify, prepareQuit, showInstallError, currentVersion, owner, repo, nativeUpdater, platform = process.platform, arch = process.arch, portable = Boolean(process.env.PORTABLE_EXECUTABLE_DIR), periodicIntervalMs = 4 * 60 * 60 * 1000 }) {
   const mode = !app.isPackaged ? 'dev' : platform === 'darwin' ? 'dmg'
-    : platform === 'win32' ? (process.env.PORTABLE_EXECUTABLE_DIR ? 'portable' : 'nsis') : 'portable';
+    : platform === 'win32' && !portable ? 'nsis' : 'portable';
   const repoUrl = `https://github.com/${owner}/${repo}`;
   const initial = { mode, currentVersion, status: 'idle' };
-  let state = initial, checking = false, quiet = false, installing = false, installErrorReported = false, timer;
+  let state = initial, checkFallback = initial, checking = false, quiet = false, installing = false, installErrorReported = false;
+  let silentUpdateEnabled = true, autoCheckEnabled = true, downloadAttempt;
+  let scheduled = false, readingSettings = false, revision = 0, startupTimer, periodicTimer;
   // Access the CJS getter only in installed builds: it constructs a native updater immediately.
   const { autoUpdater } = mode === 'nsis' ? (nativeUpdater ? { autoUpdater: nativeUpdater } : pkg) : {};
   function publish(next) { state = { ...initial, ...next }; notify('updater:state', state); return state; }
   function fail(operation) {
-    if (operation === 'check' && quiet) return publish(initial);
+    if (operation === 'check' && quiet) return publish(checkFallback);
     return publish({ status: 'error', error: messages[operation], checkedAt: timestamp() });
   }
   function nativeRelease(info) {
@@ -82,33 +84,57 @@ export function createUpdater({ app, net, request, notify, prepareQuit, showInst
     // Cleanup already removed the tray and backend. Don't leave a hidden, unusable app.
     autoUpdater.autoInstallOnAppQuit = false;
     try { fail('install'); } finally {
-      try { showInstallError(messages.install); } finally { app.quit(); }
+      try { if (installing === 'restart') showInstallError(messages.install); } finally { app.quit(); }
     }
+  }
+  function downloadFailed(attempt) {
+    // electron-updater can emit 'error' and reject the same download promise.
+    if (!attempt || downloadAttempt !== attempt) return;
+    downloadAttempt = undefined;
+    if (attempt.silent) publish(attempt.release); else fail('download');
+  }
+  function maybeDownload() {
+    if (autoUpdater && silentUpdateEnabled && !installing && state.status === 'available') void download({ silent: true });
   }
   if (autoUpdater) {
     autoUpdater.autoDownload = false;
-    autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.autoInstallOnAppQuit = silentUpdateEnabled;
     autoUpdater.allowPrerelease = false;
     autoUpdater.logger = null;
-    autoUpdater.on('checking-for-update', () => publish({ status: 'checking' }));
-    autoUpdater.on('update-available', info => publish({ ...nativeRelease(info), status: 'available' }));
+    autoUpdater.on('checking-for-update', () => { if (state.status !== 'checking') publish({ status: 'checking' }); });
+    autoUpdater.on('update-available', info => {
+      if (downloadAttempt || installing || state.status === 'downloaded') return;
+      publish({ ...nativeRelease(info), status: 'available' }); maybeDownload();
+    });
     autoUpdater.on('update-not-available', () => publish({ status: 'not-available', checkedAt: timestamp() }));
-    autoUpdater.on('download-progress', p => publish({ ...state, status: 'downloading', progress: {
-      percent: Math.min(100, Math.round(positive(p.percent))), transferred: positive(p.transferred), total: positive(p.total), bytesPerSecond: positive(p.bytesPerSecond),
-    } }));
-    autoUpdater.on('update-downloaded', info => publish({ ...nativeRelease(info), status: 'downloaded' }));
-    autoUpdater.on('error', () => installing ? installFailed() : fail(checking ? 'check' : 'download'));
+    autoUpdater.on('download-progress', p => {
+      if (downloadAttempt) publish({ ...state, status: 'downloading', progress: {
+        percent: Math.min(100, Math.round(positive(p.percent))), transferred: positive(p.transferred), total: positive(p.total), bytesPerSecond: positive(p.bytesPerSecond),
+      } });
+    });
+    autoUpdater.on('update-downloaded', info => {
+      const release = downloadAttempt?.release ?? nativeRelease(info);
+      downloadAttempt = undefined;
+      publish({ ...release, status: 'downloaded' });
+    });
+    autoUpdater.on('error', () => {
+      if (installing) installFailed();
+      else if (downloadAttempt) downloadFailed(downloadAttempt);
+      else if (state.status === 'checking') fail('check');
+    });
+    autoUpdater.on('update-cancelled', () => downloadFailed(downloadAttempt));
   }
 
   async function check({ silent = false } = {}) {
     if (checking) { if (!silent) quiet = false; return state; }
     if (['downloading', 'downloaded'].includes(state.status) || installing) return state;
+    checkFallback = state.status === 'available' ? state : initial;
     checking = true; quiet = silent;
+    publish({ status: 'checking' });
     try {
       if (autoUpdater) {
         await autoUpdater.checkForUpdates(); // The native events own the result, including the checked version.
       } else {
-        publish({ status: 'checking' });
         const response = await net.fetch(`https://api.github.com/repos/${owner}/${repo}/releases/latest`, {
           headers: { Accept: 'application/vnd.github+json', 'User-Agent': `PhuketAgent/${currentVersion}` },
           credentials: 'omit', signal: AbortSignal.timeout(15000),
@@ -117,33 +143,70 @@ export function createUpdater({ app, net, request, notify, prepareQuit, showInst
         const release = parseGithubRelease(response.status === 404 ? null : await response.json(), currentVersion, repoUrl, mode, arch, platform);
         publish({ ...release, checkedAt: timestamp() });
       }
-    } catch { fail('check'); } finally { quiet = false; checking = false; }
+    } catch { if (state.status === 'checking') fail('check'); } finally { quiet = false; checking = false; }
     return state;
   }
-  async function download() {
-    if (!autoUpdater || state.status !== 'available') throw new Error('当前没有可自动下载的更新。');
-    publish({ ...state, status: 'downloading' });
-    try { await autoUpdater.downloadUpdate(); } catch { fail('download'); }
+  async function download({ silent = false } = {}) {
+    if (!autoUpdater || state.status !== 'available' || downloadAttempt || installing) throw new Error('当前没有可自动下载的更新。');
+    const attempt = { release: state, silent };
+    downloadAttempt = attempt;
+    publish({ ...state, status: 'downloading', silent });
+    try { await autoUpdater.downloadUpdate(); } catch { downloadFailed(attempt); }
     return state;
   }
-  async function install() {
+  function shouldInstallOnQuit() {
+    return Boolean(autoUpdater?.autoInstallOnAppQuit && state.status === 'downloaded' && !installing);
+  }
+  async function install({ relaunch = true } = {}) {
     if (!autoUpdater || state.status !== 'downloaded' || installing) throw new Error('请先完成更新下载。');
-    installing = true;
+    installing = relaunch ? 'restart' : 'quit';
     // Native errors may arrive after quitAndInstall returns. Keep the install phase until exit.
-    try { await prepareQuit(); await autoUpdater.quitAndInstall(false, true); }
+    try { await prepareQuit(); await autoUpdater.quitAndInstall(true, relaunch); }
     catch { installFailed(); }
     return state;
   }
-  function cancelStartupCheck() { clearTimeout(timer); timer = undefined; }
-  function scheduleStartupCheck() {
-    cancelStartupCheck();
-    timer = setTimeout(async () => {
-      try {
-        const settings = await request('/settings');
-        if (timer && state.status === 'idle' && settings.autoCheckUpdates !== false) await check({ silent: true });
-      } catch { /* Settings unavailable: don't make a network request without the preference. */ }
-    }, 8000);
-    timer.unref?.();
+
+  function updatePeriodicTimer() {
+    if (!scheduled || !autoCheckEnabled) {
+      clearInterval(periodicTimer); periodicTimer = undefined;
+    } else if (periodicTimer === undefined) {
+      periodicTimer = setInterval(() => void backgroundCheck(false), periodicIntervalMs);
+      periodicTimer.unref?.();
+    }
   }
-  return { getState: () => state, check, download, install, scheduleStartupCheck, cancelStartupCheck };
+  function syncPreferences({ autoCheckUpdates, autoSilentUpdate }) {
+    if ([autoCheckUpdates, autoSilentUpdate].some(v => v !== undefined && typeof v !== 'boolean')) throw new TypeError('Expected boolean update preferences');
+    revision++;
+    const previouslySilent = silentUpdateEnabled;
+    if (autoSilentUpdate !== undefined) silentUpdateEnabled = autoSilentUpdate;
+    if (autoUpdater) autoUpdater.autoInstallOnAppQuit = silentUpdateEnabled;
+    if (autoCheckUpdates !== undefined) autoCheckEnabled = autoCheckUpdates;
+    updatePeriodicTimer();
+    if (!previouslySilent && silentUpdateEnabled) maybeDownload();
+  }
+  async function backgroundCheck(startup) {
+    if (!scheduled || !autoCheckEnabled || readingSettings || checking || installing || ['checking','downloading','downloaded'].includes(state.status)) return;
+    const started = revision;
+    readingSettings = true;
+    try {
+      const prefs = await request('/settings');
+      // Don't overwrite a live opt-out or restart timers after shutdown with a stale read.
+      if (revision !== started) return;
+      syncPreferences(prefs);
+      if (autoCheckEnabled && (!startup || state.status === 'idle')) await check({ silent: true });
+    } catch { /* Don't check a remote server when preferences are unavailable. */ }
+    finally { readingSettings = false; }
+  }
+  function cancelStartupCheck() {
+    scheduled = false; revision++;
+    clearTimeout(startupTimer); startupTimer = undefined;
+    updatePeriodicTimer();
+  }
+  function scheduleStartupCheck() {
+    cancelStartupCheck(); scheduled = true;
+    startupTimer = setTimeout(() => { startupTimer = undefined; void backgroundCheck(true); }, 8000);
+    startupTimer.unref?.();
+    updatePeriodicTimer();
+  }
+  return { getState: () => state, check, download, install, shouldInstallOnQuit, syncPreferences, scheduleStartupCheck, cancelStartupCheck };
 }

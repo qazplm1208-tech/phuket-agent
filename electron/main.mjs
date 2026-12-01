@@ -21,6 +21,7 @@ function showWindow() {
   win.show(); win.focus();
 }
 function notify(channel, value) {
+  if (channel === 'updater:state' && !quitting) tray?.setUpdateState(value);
   if (win && !win.isDestroyed() && webURL(win.webContents.getURL())?.origin === uiOrigin) win.webContents.send(channel, value);
 }
 function registerIPC() {
@@ -44,6 +45,7 @@ function registerIPC() {
   });
   handle('app:getVersion', () => app.getVersion());
   handle('updater:getState', () => updater.getState());
+  handle('updater:syncPreferences', prefs => updater.syncPreferences(prefs));
   handle('updater:check', () => updater.check());
   handle('updater:download', () => updater.download());
   handle('updater:install', () => updater.install());
@@ -76,7 +78,12 @@ if (!app.requestSingleInstanceLock()) {
   app.on('second-instance', showWindow);
   app.on('activate', showWindow);
   app.on('before-quit', event => {
-    if (!cleanedUp) { event.preventDefault(); void prepareQuit().then(() => app.quit(), () => app.quit()); }
+    if (cleanedUp) return;
+    event.preventDefault();
+    if (quitting) return;
+    // Use NSIS's silent, no-relaunch path also when the user opted in *after* downloading.
+    if (updater?.shouldInstallOnQuit()) void updater.install({ relaunch: false });
+    else void prepareQuit().then(() => app.quit(), () => app.quit());
   });
   app.whenReady().then(async () => {
     const ui = selectUiURL(app.isPackaged, process.env.PHUKET_AGENT_DEV_URL);
@@ -86,11 +93,17 @@ if (!app.requestSingleInstanceLock()) {
     if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
     updater = createUpdater({ app, net, request, notify, prepareQuit, currentVersion: app.getVersion(), owner: 'qazplm1208-tech', repo: 'phuket-agent',
       showInstallError: message => dialog.showErrorBox('Phuket Agent', message) });
+    // Respect a persisted opt-out even if the user checks manually before the 8s startup check.
+    try { updater.syncPreferences(await request('/settings')); }
+    catch { updater.syncPreferences({ autoSilentUpdate: false }); } // Don't assume consent until the next successful local read.
+    if (quitting) return;
     registerIPC();
     win = createWindow();
-    tray = createTray({ showWindow, quit: () => app.quit(), checkUpdates: () => {
-      showWindow(); notify('tray:changed', 'updates'); void updater.check();
-    } });
+    const showUpdates = () => { showWindow(); notify('tray:changed', 'updates'); };
+    tray = createTray({ showWindow, showUpdates, quit: () => app.quit(),
+      checkUpdates: () => { showUpdates(); void updater.check(); },
+      installUpdate: () => { if (!quitting && updater.getState().status === 'downloaded') void updater.install(); },
+    });
     await win.loadURL(ui.href);
     if (!quitting) updater.scheduleStartupCheck();
   }).catch(error => { if (!quitting) { dialog.showErrorBox('Phuket Agent', error.message); app.quit(); } });

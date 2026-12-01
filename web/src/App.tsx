@@ -56,7 +56,13 @@ export function App() {
   }, [prefs.data, health.data, version]);
   useEffect(() => { const fn = (e: KeyboardEvent) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); if (!e.repeat && (!document.querySelector('dialog[open]') || palette)) setPalette(!palette); } }; window.addEventListener('keydown', fn); return () => window.removeEventListener('keydown', fn); }, [palette]);
   useEffect(() => { if (toast) { const id = setTimeout(() => notify(''), 4000); return () => clearTimeout(id); } }, [toast]);
-  const save = useCallback(async (v: Partial<AppSettings>) => { const s = await api('PUT /api/settings', v); prefs.accept(s); }, [prefs.accept]);
+  const save = useCallback(async (v: Partial<AppSettings>) => {
+    const s = await api('PUT /api/settings', v);
+    prefs.accept(s);
+    if (v.autoCheckUpdates !== undefined || v.autoSilentUpdate !== undefined) {
+      await window.phuketDesktop?.updater?.syncPreferences?.({ autoCheckUpdates: s.autoCheckUpdates, autoSilentUpdate: s.autoSilentUpdate });
+    }
+  }, [prefs.accept]);
   function dismiss(path?: Page) { void action.run('保存教程状态', async () => {
     if (prefs.data?.seenTutorialVersion !== version) await save({ seenTutorialVersion: version });
     try { localStorage.setItem('phuket-agent.seenTutorialVersion', version); } catch { /* Server persistence still applies. */ }
@@ -64,7 +70,7 @@ export function App() {
   }); }
   function acceptSub(s: SubagentStatus) { sub.accept(s); if (visitedHarness) harness.reload(); }
   const openTutorial = () => { action.clearError(); setTutorial('manual'); };
-  return <div className={'shell' + (window.phuketDesktop?.platform === 'darwin' ? ' mac' : '')}><Sidebar page={page} version={version} updates={['available','downloading','downloaded'].includes(update?.status ?? '')} tutorial={openTutorial}/>
+  return <div className={'shell' + (window.phuketDesktop?.platform === 'darwin' ? ' mac' : '')}><Sidebar page={page} version={version} update={update} tutorial={openTutorial}/>
     <Titlebar status={local.data} python={sub.data?.python} dark={dark} theme={() => void save({ theme: dark ? 'light' : 'dark' }).catch(e => notify(message(e)))} palette={() => setPalette(true)} groups={() => { local.reload(); showOverview(n => n+1); navigate('/'); scroll.current?.scrollTo(0,0); }}/>
     <main ref={scroll} className="main"><div className="page"><div className="breadcrumb">工作台<span>/</span><b>{pages.find(p => p.path === page)?.name}</b></div>
       {[prefs,health,sub,local].map((r,i) => r.error && <Notice key={i} error retry={r.reload}>{r.error}</Notice>)}

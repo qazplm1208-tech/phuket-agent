@@ -12,7 +12,7 @@ export const maskApiKey = (key: string) => !key ? '' : key.length > 8 ? `****${k
 interface Documents { settings: AppSettings; subagent: StoredSubagentConfig; harness: HarnessConfig }
 const targets = Object.fromEntries(subagentHarnessIds.map(id => [id, false])) as SubagentConfig['targets'];
 const defaults: Documents = {
-  settings: { theme: 'system', language: 'zh-CN', seenTutorialVersion: '', autoCheckUpdates: true },
+  settings: { theme: 'system', language: 'zh-CN', seenTutorialVersion: '', autoCheckUpdates: true, autoSilentUpdate: true },
   subagent: { profiles: [], apiKey: '', keySource: 'manual', switchProviderId: null, groupName: '', maskedKey: '', baseUrl: '', protocol: 'openai-responses',
     model: '', models: [], notes: '', reasoningEffort: 'high', defaultMode: 'edit', maxContextTokens: 272000, enableChunkCompaction: true, compactTriggerPct: 88,
     compactKeepRecentGroups: 2, allowModelOverride: true, keyStorage: 'mcp-env', writeRules: true, targets, updatedAt: null },
@@ -39,7 +39,7 @@ export class AgentDb {
       // Wave-one installations stored placeholder {version, config} documents.
       for (const name of ['subagent', 'harness'] as const) { const v = this.get(name); if ('version' in v && 'config' in v && isRecord(v.config)) this.set(name, defaults[name]); }
       const old = this.get('settings');
-      if (!old.theme || !old.language) this.set('settings', { ...defaults.settings, ...old });
+      if (!old.theme || !old.language || !Object.hasOwn(old, 'autoSilentUpdate')) this.set('settings', { ...defaults.settings, ...old });
       this.#db.exec('COMMIT');
     } catch (error) { this.#db.close(); throw error; }
   }

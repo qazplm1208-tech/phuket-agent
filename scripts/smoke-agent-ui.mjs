@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
@@ -175,13 +175,21 @@ async function windowRunner() {
   const win=new BrowserWindow({width:1280,height:800,useContentSize:true,enableLargerThanScreen:true,show:false,frame:false,webPreferences:{preload:path.join(root,'electron/preload.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false,backgroundThrottling:false}});
   const wc=win.webContents, errors=[], owned=new Set([process.pid]); let installed=false, appliedTheme='';
   const own=()=>{for(const p of app.getAppMetrics()) owned.add(p.pid);};
-  const capture=setInterval(own,250); let updater={status:'idle',currentVersion:manifest.version,mode:'nsis'};
-  const publish=s=>{updater={...updater,...s};wc.send('updater:state',updater);return updater;};
-  // Real production preload + deterministic native-only IPC; update tests never check a remote release.
+  const capture=setInterval(own,250), release={version:'1.1.0'};
+  const native=new EventEmitter();
+  native.checkForUpdates=async()=>{native.emit('update-available',release);};
+  native.downloadUpdate=async()=>{native.emit('download-progress',{percent:42});};
+  native.quitAndInstall=(silent,relaunch)=>{assert(silent && relaunch);installed=true;};
+  const {createUpdater}=await import('../electron/updater.mjs');
+  const updater=createUpdater({app:{isPackaged:true},platform:'win32',portable:false,nativeUpdater:native,
+    currentVersion:manifest.version,owner:'fixture',repo:'agent',notify:(channel,value)=>wc.send(channel,value),prepareQuit:async()=>{}});
+  let syncedPrefs;
+  // Real preload and controller; fake native operations never contact a release server or launch an installer.
   ipcMain.handle('app:getVersion',()=> manifest.version);
   ipcMain.handle('window:setTheme',(_event,t)=>{appliedTheme=t;}); ipcMain.handle('window:isMaximized',()=>false);
-  ipcMain.handle('updater:getState',()=>updater); ipcMain.handle('updater:check',()=>publish({status:'available',latestVersion:'1.1.0'}));
-  ipcMain.handle('updater:download',()=>publish({status:'downloaded'})); ipcMain.handle('updater:install',()=>{installed=true;return updater;});
+  ipcMain.handle('updater:getState',()=>updater.getState()); ipcMain.handle('updater:check',()=>updater.check());
+  ipcMain.handle('updater:syncPreferences',(_event,prefs)=>{syncedPrefs=prefs;updater.syncPreferences(prefs);});
+  ipcMain.handle('updater:download',()=>updater.download()); ipcMain.handle('updater:install',()=>updater.install());
   wc.session.webRequest.onBeforeRequest({urls:['http://*/*','https://*/*']},(d,cb)=>{const outside=new URL(d.url).origin!==url;if(outside)errors.push('Unexpected non-fixture request'); cb({cancel:outside});});
   wc.on('render-process-gone',(_e,d)=>errors.push('Renderer exited: '+d.reason));
   wc.on('preload-error',(_e,_p,e)=>errors.push(e.message));
@@ -329,7 +337,22 @@ async function windowRunner() {
     }
     console.log('PASS single custom select chevron on endpoints, model bindings and Zone Lead fields in light and dark themes');
     await btn('跟随系统');
-    await btn('检查更新'); await wait('release shortcut',h=>!!h.one('aside footer button[title="查看可用更新"]')); await btn('下载更新'); await btn('重启并安装'); assert(installed);
+    await checked('autoSilentUpdate',true); await toggle('autoSilentUpdate'); await checked('autoSilentUpdate',false);
+    await toggle('autoCheckUpdates'); await checked('autoCheckUpdates',false);
+    await btn('检查更新'); await wait('release shortcut',h=>!!h.one('aside footer button[title="查看可用更新"]'));
+    assert.deepEqual(syncedPrefs,{autoCheckUpdates:false,autoSilentUpdate:false}); assert.equal((await api('/settings')).autoSilentUpdate,false);
+    await toggle('autoSilentUpdate'); await wait('silent download progress',h=>!!h.exact('#updates b','正在后台静默下载 v1.1.0（42%）'));
+    assert.deepEqual(syncedPrefs,{autoCheckUpdates:false,autoSilentUpdate:true}); assert.equal(native.autoInstallOnAppQuit,true);
+    native.emit('error',new Error('fixture download failure'));
+    await wait('quiet manual fallback',h=>!!h.exact('#updates button','下载更新') && !h.one('#updates [role=alert]'));
+    await btn('下载更新'); await wait('manual retry progress',h=>!!h.exact('#updates b','正在下载 v1.1.0（42%）'));
+    native.emit('update-downloaded',release);
+    await wait('download ready',h=>!!h.exact('#updates b','新版本 v1.1.0 已在后台准备就绪（退出应用时自动静默安装）'));
+    await toggle('autoSilentUpdate'); await wait('ready without install on quit',h=>!!h.exact('#updates b','新版本 v1.1.0 已在后台准备就绪'));
+    assert.equal(native.autoInstallOnAppQuit,false); assert(!installed);
+    await toggle('autoSilentUpdate'); await wait('rearm install on quit',h=>h.text(h.one('#updates')).includes('（退出应用时自动静默安装）'));
+    await nav('/usage'); await click('aside footer button','v1.1.0 就绪'); await heading('设置');
+    assert(!installed); await btn('立即静默重启安装'); assert(installed);
     await btn('打开使用教程'); await title('Phuket Agent · 使用教程'); await btn('我知道了'); await dismissed();
     await wc.debugger.sendCommand('Emulation.clearDeviceMetricsOverride'); win.setSize(680,480); await wait('compact layout',()=>window.innerWidth<=680); assert(await evaluate(h=>{const main=h.one('main');return main.scrollWidth<=main.clientWidth+1 && document.documentElement.scrollWidth<=window.innerWidth; }));
     await nav('/harness'); await tab('客户端部署'); await btn('卸载'); await title('卸载所选目标？'); await btn('确认卸载'); await dismissed();

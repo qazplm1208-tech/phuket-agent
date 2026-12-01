@@ -19,6 +19,7 @@ contextBridge.exposeInMainWorld('phuketDesktop', {
   openExternal: url => ipcRenderer.invoke('app:openExternal', url),
   updater: {
     getState: () => ipcRenderer.invoke('updater:getState'),
+    syncPreferences: ({ autoCheckUpdates, autoSilentUpdate }) => ipcRenderer.invoke('updater:syncPreferences', { autoCheckUpdates, autoSilentUpdate }),
     check: () => ipcRenderer.invoke('updater:check'),
     download: () => ipcRenderer.invoke('updater:download'),
     install: () => ipcRenderer.invoke('updater:install'),

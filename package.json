@@ -1,6 +1,6 @@
 {
   "name": "phuket-agent",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "productName": "Phuket Agent",
   "description": "Standalone Subagent and Multi-Agent Orchestration desktop workbench",
   "author": "Phuket Agent",

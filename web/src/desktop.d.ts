@@ -8,6 +8,7 @@ interface DesktopUpdate {
   releaseNotes?: string;
   checkedAt?: string;
   error?: string;
+  silent?: boolean;
   progress?: { percent: number };
 }
 interface Window {
@@ -19,6 +20,7 @@ interface Window {
     onTrayChange(cb: (topic: string) => void): () => void;
     updater: {
       getState(): Promise<DesktopUpdate>; check(): Promise<DesktopUpdate>; download(): Promise<DesktopUpdate>; install(): Promise<DesktopUpdate>;
+      syncPreferences(prefs: Pick<import('../../shared/types').AppSettings, 'autoCheckUpdates' | 'autoSilentUpdate'>): Promise<void>;
       onStateChange(cb: (state: DesktopUpdate) => void): () => void;
     };
   };

@@ -1,6 +1,6 @@
 # Phuket Agent local API (v1)
 
-The management API listens on loopback. Errors use `{ "error": { "code": string, "message": string } }`. `GET /api/health` returns `ok`, `app`, `apiVersion`, and `version`. Settings updates merge only the fields supplied: `theme` (`system`, `light`, `dark`), `language` (`zh-CN`), `autoCheckUpdates`, and `seenTutorialVersion`. `PATCH` is retained for the scaffold renderer.
+The management API listens on loopback. Errors use `{ "error": { "code": string, "message": string } }`. `GET /api/health` returns `ok`, `app`, `apiVersion`, and `version`. Settings updates merge only the fields supplied: `theme` (`system`, `light`, `dark`), `language` (`zh-CN`), `autoCheckUpdates`, `autoSilentUpdate`, and `seenTutorialVersion`. Both update preferences are booleans and default to `true`. `autoCheckUpdates` controls the startup and four-hour background checks. On Windows installer builds, `autoSilentUpdate` enables background download and verification, followed by silent installation on normal quit without relaunch. macOS and portable builds only detect releases and offer a download link. `PATCH` is retained for the scaffold renderer.
 
 ## Connections and deployment
 

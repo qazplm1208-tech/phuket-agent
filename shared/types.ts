@@ -3,6 +3,7 @@ export interface AppSettings {
   language: 'zh-CN';
   seenTutorialVersion: string;
   autoCheckUpdates: boolean;
+  autoSilentUpdate: boolean;
 }
 
 export interface DetectedSwitchGroup {

@@ -15,7 +15,7 @@ const runtime = choice(harnessRuntimeTypes), workspaceMode = choice(harnessWorks
 const targets = (v: unknown) => unique(list(choice(subagentHarnessIds), subagentHarnessIds.length, 1)(v), x => x);
 const nullable = <T>(read: Read<T>): Read<T | null> => v => v === null ? v : read(v);
 const blankOr = <T>(read: Read<T>): Read<T | ''> => v => v === '' ? v : read(v);
-const settingsFields = { theme: choice(['system','light','dark']), language: choice(['zh-CN']), seenTutorialVersion: text(80), autoCheckUpdates: boolean };
+const settingsFields = { theme: choice(['system','light','dark']), language: choice(['zh-CN']), seenTutorialVersion: text(80), autoCheckUpdates: boolean, autoSilentUpdate: boolean };
 export const settings = schema(v => fields<Partial<AppSettings>>(v, settingsFields));
 const keyFields = { keySource: choice(['manual','phuket-switch']), switchProviderId: nullable(text(256,1)), apiKey: string(16384,1,s => /^[\x21-\x7e]+$/.test(s)) };
 const endpoint = { ...keyFields, protocol: choice(subagentProtocols), baseUrl: string(4096,1,httpBase), model };
