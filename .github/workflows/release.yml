@@ -1,0 +1,133 @@
+name: Release
+'on':
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing stable tag, for example v1.0.0'
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  PYTHONUTF8: '1'
+  npm_config_update_notifier: 'false'
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, platform: windows }
+          - { os: macos-15-intel, platform: macos }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Check tag and isolate fixture paths
+        run: |
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          if ($env:RELEASE_TAG -cne "v$version" -or $version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw 'Expected a matching stable tag.' }
+          $root = Join-Path $env:RUNNER_TEMP "agent-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          foreach ($entry in @{PHUKET_AGENT_USER_HOME='home'; PHUKET_AGENT_HOME='agent'; PHUKET_SWITCH_HOME='empty-switch'; PLUGIN_DATA='plugin-data'}.GetEnumerator()) {
+            $dir = Join-Path $root $entry.Value
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            "$($entry.Key)=$dir" >> $env:GITHUB_ENV
+          }
+      - run: npm ci
+      - run: node scripts/api-contract.mjs --check
+      - run: npm run typecheck
+      - run: python -m py_compile subagent/astra_mcp_server.py subagent/harness_mcp_server.py
+      - run: python -m unittest discover -s subagent -p 'test_*.py' -v
+      - run: npm test
+      - name: Build Windows NSIS and portable targets
+        if: runner.os == 'Windows'
+        run: npm run dist:win
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: Build arm64 and x64 DMG and ZIP targets
+        if: runner.os == 'macOS'
+        run: npm run dist:mac
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: Verify ad-hoc signatures on both architectures
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          codesign --verify --deep --strict --verbose=2 'release/mac-arm64/Phuket Agent.app'
+          codesign --verify --deep --strict --verbose=2 'release/mac/Phuket Agent.app'
+      - name: Verify distribution files
+        id: assets
+        run: |
+          $v = $env:RELEASE_TAG.Substring(1)
+          $paths = if ($IsWindows) {
+            "release/Phuket.Agent.Setup.$v.exe", "release/Phuket.Agent.Setup.$v.exe.blockmap", 'release/latest.yml', "release/Phuket.Agent.$v.exe"
+          } else {
+            "release/Phuket.Agent.$v-arm64.dmg", "release/Phuket.Agent.$v-x64.dmg", "release/Phuket.Agent.$v-arm64.zip", "release/Phuket.Agent.$v-x64.zip"
+          }
+          foreach ($p in $paths) { if (!(Test-Path -LiteralPath $p -PathType Leaf) -or !(Get-Item -LiteralPath $p).Length) { throw "Missing or empty: $p" } }
+          'paths<<END' >> $env:GITHUB_OUTPUT
+          $paths >> $env:GITHUB_OUTPUT
+          'END' >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: ${{ steps.assets.outputs.paths }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release/
+      - name: Publish and verify all eight assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          v=${RELEASE_TAG#v}
+          assets=("Phuket.Agent.Setup.$v.exe" "Phuket.Agent.Setup.$v.exe.blockmap" latest.yml "Phuket.Agent.$v.exe"
+                  "Phuket.Agent.$v-arm64.dmg" "Phuket.Agent.$v-x64.dmg" "Phuket.Agent.$v-arm64.zip" "Phuket.Agent.$v-x64.zip")
+          paths=()
+          for asset in "${assets[@]}"; do
+            [[ -s "release/$asset" ]] || { echo "Missing or empty: $asset" >&2; exit 1; }
+            paths+=("release/$asset")
+          done
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title "Phuket Agent $RELEASE_TAG" --notes-file CHANGELOG.md
+          fi
+          gh release upload "$RELEASE_TAG" "${paths[@]}" --clobber
+          published=$(gh release view "$RELEASE_TAG" --json assets)
+          for asset in "${assets[@]}"; do
+            jq -e --arg name "$asset" 'any(.assets[]; .name == $name and .size > 0)' <<< "$published" >/dev/null
+          done
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease=false

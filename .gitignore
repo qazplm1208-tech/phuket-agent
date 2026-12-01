@@ -1,0 +1,14 @@
+node_modules/
+dist/
+release/
+.work/
+.npm-cache/
+__pycache__/
+*.py[cod]
+*.log
+*.tsbuildinfo
+*.db
+*.db-*
+.env
+.env.*
+.DS_Store

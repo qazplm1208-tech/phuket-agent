@@ -1,0 +1,81 @@
+{
+  "name": "phuket-agent",
+  "version": "1.0.0",
+  "productName": "Phuket Agent",
+  "description": "Standalone Subagent and Multi-Agent Harness desktop workbench",
+  "author": "Phuket Agent",
+  "private": true,
+  "type": "module",
+  "main": "electron/main.mjs",
+  "repository": { "type": "git", "url": "https://github.com/qazplm1208-tech/phuket-agent.git" },
+  "homepage": "https://github.com/qazplm1208-tech/phuket-agent",
+  "engines": { "node": ">=24.0.0 <25" },
+  "scripts": {
+    "dev": "concurrently --kill-others --names server,web \"tsx watch server/index.ts\" \"vite\"",
+    "start": "node dist/server/index.js",
+    "build": "tsc -p tsconfig.server.json && vite build",
+    "desktop": "npm run build && electron .",
+    "desktop:start": "electron .",
+    "icons": "node scripts/generate-desktop-icons.mjs",
+    "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.web.json --noEmit",
+    "test": "node --import tsx --test \"server/**/*.test.ts\" \"electron/*.test.mjs\"",
+    "dist:win": "npm run build && electron-builder --win --publish never",
+    "dist:mac": "npm run build && electron-builder --mac --publish never"
+  },
+  "dependencies": {
+    "@iarna/toml": "^2.2.5",
+    "cors": "^2.8.5",
+    "electron-updater": "^6.8.11",
+    "express": "^5.1.0",
+    "js-yaml": "^4.1.0",
+    "lucide-react": "^0.577.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "semver": "^7.8.6"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.3",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^5.1.0",
+    "concurrently": "^9.2.0",
+    "electron": "^45.4.1",
+    "electron-builder": "^26.18.0",
+    "tsx": "^4.20.0",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.0"
+  },
+  "build": {
+    "appId": "com.phuketcore.agent",
+    "productName": "Phuket Agent",
+    "artifactName": "Phuket.Agent.${version}-${arch}.${ext}",
+    "asar": false,
+    "releaseInfo": { "releaseNotesFile": "CHANGELOG.md" },
+    "publish": [{ "provider": "github", "owner": "qazplm1208-tech", "repo": "phuket-agent", "releaseType": "release" }],
+    "directories": { "output": "release" },
+    "files": [
+      "dist/**/*", "electron/**/*", "subagent/astra_mcp_server.py", "subagent/harness_mcp_server.py", "package.json",
+      "!dist/**/*.map", "!**/*.test.*", "!subagent/test_*.py", "!**/__pycache__/**",
+      "!.work/**", "!.npm-cache/**", "!dist/server/test/**", "!web/**", "!server/**", "!shared/**", "!scripts/**"
+    ],
+    "win": {
+      "icon": "electron/icon.ico",
+      "target": [{ "target": "nsis", "arch": ["x64"] }, { "target": "portable", "arch": ["x64"] }]
+    },
+    "nsis": {
+      "artifactName": "Phuket.Agent.Setup.${version}.${ext}",
+      "oneClick": false, "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true, "createStartMenuShortcut": true, "shortcutName": "Phuket Agent",
+      "installerIcon": "electron/icon.ico", "uninstallerIcon": "electron/icon.ico", "deleteAppDataOnUninstall": false
+    },
+    "portable": { "artifactName": "Phuket.Agent.${version}.${ext}" },
+    "mac": {
+      "icon": "electron/icon-mac.png", "category": "public.app-category.developer-tools",
+      "identity": "-", "hardenedRuntime": false, "gatekeeperAssess": false,
+      "target": [{ "target": "dmg", "arch": ["arm64", "x64"] }, { "target": "zip", "arch": ["arm64", "x64"] }]
+    },
+    "dmg": { "artifactName": "Phuket.Agent.${version}-${arch}.${ext}" }
+  }
+}
