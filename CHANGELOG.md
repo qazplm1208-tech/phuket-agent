@@ -2,6 +2,9 @@
 
 ## 1.0.0
 
-- Standalone Electron workbench for Subagent and Multi-Agent Harness.
-- Optional read-only inspection of local Phuket Switch groups with masked credentials.
-- Isolated Agent storage, versioned loopback API, desktop icons, and Windows/macOS release workflow.
+- **独立 Electron 桌面工作台**：采用青翠绿配色的现代极简主题，可切换亮色与暗色。默认使用独立数据目录 `~/.phuket-agent` 和本地端口 `15730`，不依赖 CC Switch，也不绑定特定目标站点。
+- **分组与端点**：自动以只读方式探测本机 `Phuket Switch` 已配置的分组，无需重复填写 Key，也不会修改其数据库。未安装 Phuket Switch 时，可独立配置通用端点。
+- **单子代理（`gpt-astra-subagent`）**：支持跨分组 Profile，可一键部署到 9 种客户端。可按模型设置上下文上限与分段压缩阈值；子代理开工前先与主代理核对目标、边界和交付要求。
+- **多代理编排（预览版，`phuket-harness`）**：主代理负责分析规划，将编码委派给按任务动态命名的专家。可为模型填写短说明，派单时自由选模，并按模型或分组单独选择运行器（含官方 `dsh --profile headless --patch`）。各对话相互隔离，留言板按 FIFO 排队避免冲突，并自动记录工作日志。
+- **分区总管（Zone Lead，默认关闭）**：启用后可按项目混用两层与三层结构：轻量项目由主代理直接派单，复杂项目由总管按子类别接管留言板、审阅派单与交付。主代理优先向总管询问技术细节，子代理遇到的卡点由总管整理上报。默认不跨板；只有主代理通过 `watch_categories` 明确点名其他分类时，才检查对应留言板。
+- **用量与教程**：在同一份本地账本中合并统计子代理与多代理编排的用量。首次安装或版本更新后，首次打开工作台会自动弹出交互式使用教程；左侧边栏左下角也保留了常驻入口。

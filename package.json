@@ -2,7 +2,7 @@
   "name": "phuket-agent",
   "version": "1.0.0",
   "productName": "Phuket Agent",
-  "description": "Standalone Subagent and Multi-Agent Harness desktop workbench",
+  "description": "Standalone Subagent and Multi-Agent Orchestration desktop workbench",
   "author": "Phuket Agent",
   "private": true,
   "type": "module",
@@ -66,6 +66,7 @@
     },
     "nsis": {
       "artifactName": "Phuket.Agent.Setup.${version}.${ext}",
+      "language": "2052", "installerLanguages": ["zh_CN"],
       "oneClick": false, "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true, "createStartMenuShortcut": true, "shortcutName": "Phuket Agent",
       "installerIcon": "electron/icon.ico", "uninstallerIcon": "electron/icon.ico", "deleteAppDataOnUninstall": false

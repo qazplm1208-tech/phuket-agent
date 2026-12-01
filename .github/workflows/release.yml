@@ -46,6 +46,13 @@ jobs:
           $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
           if ($env:RELEASE_TAG -cne "v$version" -or $version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw 'Expected a matching stable tag.' }
           $root = Join-Path $env:RUNNER_TEMP "agent-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Path $root -Force | Out-Null
+          if ($IsMacOS) {
+            $root = python -c "import os, sys; print(os.path.realpath(sys.argv[1]))" $root
+            $tmp = Join-Path $root 'tmp'
+            New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+            "TMPDIR=$tmp" >> $env:GITHUB_ENV
+          }
           foreach ($entry in @{PHUKET_AGENT_USER_HOME='home'; PHUKET_AGENT_HOME='agent'; PHUKET_SWITCH_HOME='empty-switch'; PLUGIN_DATA='plugin-data'}.GetEnumerator()) {
             $dir = Join-Path $root $entry.Value
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
