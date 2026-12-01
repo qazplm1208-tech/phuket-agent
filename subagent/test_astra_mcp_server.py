@@ -636,6 +636,48 @@ class AstraTests(unittest.TestCase):
         self.assertEqual([b['tool_use_id'] for b in body['messages'][2]['content']], ['first', 'second'])
         self.assertEqual(result['usage']['total_tokens'], 15)
 
+    def test_anthropic_cache_breakpoints_mark_newest_turns(self):
+        history = [astra.message('one', 'user'), astra.message('two', 'user'), astra.message('checking'),
+                   astra.call_item('read_file', {'path': 'notes'}, 'first'), astra.call_item('list_dir', {}, 'second'),
+                   {'type': 'function_call_output', 'call_id': 'first', 'output': 'data'},
+                   {'type': 'function_call_output', 'call_id': 'second', 'output': 'ok'}]
+        original_history = json.dumps(history)
+        reply = {'content': [{'type': 'text', 'text': 'ready'}], 'usage': {'input_tokens': 1}}
+        with patch.object(astra.urllib.request, 'urlopen', return_value=Response(reply)) as send:
+            astra.call_subagent_api(history, 'policy', astra.build_openai_tools('edit'), 'none', 'stable-key',
+                                    model='custom-model', protocol='anthropic-messages', base_url='https://offline.invalid')
+        body = json.loads(send.call_args.args[0].data)
+        ephemeral = {'type': 'ephemeral'}
+        self.assertEqual(body['system'], [{'type': 'text', 'text': 'policy', 'cache_control': ephemeral}])
+        turns = body['messages']
+        marked = [(i, j, b['cache_control']) for i, m in enumerate(turns) for j, b in enumerate(m['content']) if 'cache_control' in b]
+        self.assertEqual(marked, [(i, len(turns[i]['content']) - 1, ephemeral) for i in range(len(turns) - 2, len(turns))])
+        self.assertLessEqual(len(body['system']) + len(marked), astra.ANTHROPIC_CACHE_BREAKPOINTS)
+        self.assertEqual(turns[2]['content'][0], {'type': 'tool_result', 'tool_use_id': 'first', 'content': 'data'})
+        self.assertEqual(turns[2]['content'][1]['content'], 'ok')
+        self.assertEqual([b['tool_use_id'] for b in turns[2]['content']], ['first', 'second'])
+        self.assertEqual(json.dumps(history), original_history)
+
+    def test_anthropic_cache_breakpoints_never_exceed_limit_and_skip_empty(self):
+        self.assertEqual(astra._mark_anthropic_breakpoints('', []), [])
+        messages = [{'role': 'user', 'content': [{'type': 'text', 'text': f'm{i}'}]} for i in range(10)]
+        original_content = messages[-1]['content']
+        messages.extend([{'role': 'assistant', 'content': ' tail\n'}, {'role': 'user', 'content': []},
+                         {'role': 'assistant', 'content': ''}])
+        with patch.object(astra, 'ANTHROPIC_TAIL_CACHE_BREAKPOINTS', 99):
+            blocks = astra._mark_anthropic_breakpoints('policy', messages)
+        marked = [m for m in messages if m['content'] and m['content'][-1].get('cache_control')]
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(len(marked), astra.ANTHROPIC_CACHE_BREAKPOINTS - len(blocks))
+        self.assertEqual(marked[-1]['content'], [{'type': 'text', 'text': ' tail\n', 'cache_control': {'type': 'ephemeral'}}])
+        self.assertEqual([m['content'] for m in messages[-2:]], [[], ''])
+        self.assertEqual(original_content, [{'type': 'text', 'text': 'm9'}])
+        with patch.object(astra, 'ANTHROPIC_TAIL_CACHE_BREAKPOINTS', 0):
+            fresh = [{'role': 'user', 'content': [{'type': 'text', 'text': f'm{i}'}]} for i in range(10)]
+            blocks = astra._mark_anthropic_breakpoints('policy', fresh)
+        self.assertEqual(len(blocks), 1)
+        self.assertFalse(any(b.get('cache_control') for m in fresh for b in m['content']))
+
     def test_gemini_translation_preserves_call_names_and_signature(self):
         req, body, result = self.request('gemini-native', {'candidates': [{'content': {'parts': [{'text': 'ready'}, {'functionCall': {'id': 'native-17', 'name': 'edit_file', 'args': {'path': 'a'}}, 'thoughtSignature': 'opaque-signature'}]}}], 'usageMetadata': {'promptTokenCount': 12, 'candidatesTokenCount': 3, 'cachedContentTokenCount': 4, 'totalTokenCount': 15}})
         self.assertEqual(req.full_url, 'https://offline.invalid/relay/v1beta/models/custom-model:generateContent')

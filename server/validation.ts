@@ -1,5 +1,5 @@
 import { DEFAULT_HARNESS_STEWARD, HARNESS_RESOURCE_ID, isDescriptiveAgentId, MAX_SUBAGENT_CONTEXT_TOKENS, MIN_SUBAGENT_CONTEXT_TOKENS, MODEL_SLUG } from '../shared/constants.js';
-import { harnessRuntimeTypes, harnessWorkspaceModes, subagentHarnessIds, subagentProtocols, type AppSettings, type ApplyHarnessRequest, type ApplySubagentRequest, type HarnessAgentConfig, type HarnessBusQuery, type HarnessConfig, type HarnessConflictResource, type HarnessTestRequest, type HarnessWorklogQuery, type RemoveHarnessRequest, type RemoveSubagentRequest, type SaveHarnessRequest, type SubagentConnectionInput, type SubagentProfileInput, type SubagentTestRequest } from '../shared/types.js';
+import { harnessRuntimeTypes, harnessWorkspaceModes, subagentHarnessIds, subagentProtocols, type AppSettings, type ApplyHarnessRequest, type ApplySubagentRequest, type HarnessAgentConfig, type HarnessBusQuery, type HarnessConfig, type HarnessConflictResource, type HarnessTestRequest, type HarnessWorklogQuery, type RemoveHarnessRequest, type RemoveSubagentRequest, type SaveHarnessRequest, type SaveSubagentRequest, type SubagentConnectionInput, type SubagentProfileInput, type SubagentTestRequest } from '../shared/types.js';
 import { httpBase, isRecord } from './common.js';
 import { boolean, choice, fields, integer, invalid, list, schema, string, unique, type Read } from './input.js';
 import { scrub } from './subagentRedaction.js';
@@ -29,9 +29,11 @@ const profile = (v: unknown) => {
   if (p.id.toLowerCase() === 'default') invalid('The default profile ID is reserved.');
   return p;
 };
-export const applySubagent = schema(v => oneSource(fields<ApplySubagentRequest>(v, { ...selection, targets, profiles: v => unique(list(profile,20)(v), p => p.id.toLowerCase()),
+const subagentFields = { ...selection, profiles: (v: unknown) => unique(list(profile,20)(v), p => p.id.toLowerCase()),
   defaultMode: mode, keyStorage: choice(['mcp-env','user-env']), writeRules: boolean, pythonPath: text(4096), customInstructions: instructions,
-  allowModelOverride: boolean, enableChunkCompaction: boolean, compactTriggerPct: integer(40,95), compactKeepRecentGroups: integer(0,20) }, ['targets'])));
+  allowModelOverride: boolean, enableChunkCompaction: boolean, compactTriggerPct: integer(40,95), compactKeepRecentGroups: integer(0,20) };
+export const saveSubagent = schema(v => oneSource(fields<SaveSubagentRequest>(v, { ...subagentFields, baseUrl: blankOr(endpoint.baseUrl), model: blankOr(model) })));
+export const applySubagent = schema(v => oneSource(fields<ApplySubagentRequest>(v, { ...subagentFields, targets }, ['targets'])));
 export const removeSubagent = schema(v => fields<RemoveSubagentRequest>(v,{ targets, removeRules: boolean },['targets']));
 export const testSubagent = schema(v => {
   const r = oneSource(fields<SubagentTestRequest>(v,{ ...endpoint, profileId, pythonPath: text(4096), testUpstream: boolean }));
@@ -69,7 +71,7 @@ const harnessFields = { enabled: boolean, allowedRuntimes: (v: unknown) => [...n
   defaultMode: mode, modelNotes: modelMap(text(200)), modelRuntimes: modelMap(runtime), dispatchOnlyCoordinator: boolean, autoRecordWorklog: boolean,
   enableConflictBoard: boolean, enableCategorySteward: boolean, crossCategoryBoardConflict: boolean, stewardProfileId: blankOr(profileId), stewardModel: blankOr(model), stewardRuntime: blankOr(runtime),
   defaultConflictResources: (v: unknown) => unique(list(resource,24)(v),r=>r.resource), strictAntiChatter: boolean, maxPeerMessagesPerTurn: integer(1,12), maxMessagesPerPair: integer(1,10),
-  allowAutoWakePeer: boolean, defaultWorkspace: text(4096), teamInstructions: text(8192), writeRules: boolean, agents: (v: unknown) => unique(list(agent,16)(v),a=>a.id) };
+  allowAutoWakePeer: boolean, defaultWorkspace: text(4096), teamInstructions: string(8192, 0, s => singleLine(s.replace(/[\r\n\t]/g, ''))), writeRules: boolean, agents: (v: unknown) => unique(list(agent,16)(v),a=>a.id) };
 export function harnessRuntimeIssue(c: SaveHarnessRequest) {
   if (!c.allowedRuntimes) return;
   for (const [name, ids] of [['defaultRuntime',[c.defaultRuntime]],['stewardRuntime',[c.stewardRuntime]],['modelRuntimes',Object.values(c.modelRuntimes ?? {})]] as const) {

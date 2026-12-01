@@ -6,7 +6,7 @@ import { APP_VERSION } from '../shared/constants.js';
 import type { HealthStatus } from '../shared/types.js';
 import type { RequestHandler } from 'express';
 import { settings, harnessBusQuery, harnessWorklogQuery } from './validation.js';
-import { applySubagent, getSubagentStatus, previewSubagent, removeSubagent, testSubagent } from './subagentManager.js';
+import { applySubagent, getSubagentStatus, previewSubagent, removeSubagent, saveSubagentConfig, testSubagent } from './subagentManager.js';
 import { getSubagentUsage } from './subagentUsage.js';
 import { applyHarness, clearHarnessBus, getHarnessBus, getHarnessStatus, getHarnessWorklogs, previewHarness, removeHarness, saveHarnessConfig, testHarness } from './harnessManager.js';
 import { ApiError, bad, loopbackRequest, missing } from './common.js';
@@ -41,6 +41,7 @@ export function createApp(db: AgentDb) {
   app.put('/api/settings', updateSettings);
   app.patch('/api/settings', updateSettings);
   app.get('/api/subagent', (_req,res) => res.json(getSubagentStatus(db)));
+  app.put('/api/subagent', (req,res) => res.json(saveSubagentConfig(db, req.body)));
   app.get('/api/subagent/usage', async (_req,res) => res.json(await getSubagentUsage(db)));
   app.post('/api/subagent/preview-diff', (req,res) => res.json(previewSubagent(db, req.body)));
   app.post('/api/subagent/apply', (req,res) => res.json(applySubagent(db, req.body)));

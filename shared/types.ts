@@ -89,7 +89,8 @@ export interface SubagentUsageResponse {
   bySource?: Record<SubagentUsageSource, SubagentUsageTotals>;
   totals: SubagentUsageTotals; byModel: SubagentUsageByModel[]; sessions: SubagentSessionUsage[]; workers: SubagentWorkerUsage[]; updatedAt: string;
 }
-export interface ApplySubagentRequest extends SubagentConnectionInput, Partial<Pick<SubagentConfig, 'enableChunkCompaction' | 'compactTriggerPct' | 'compactKeepRecentGroups' | 'defaultMode' | 'allowModelOverride' | 'keyStorage' | 'writeRules' | 'pythonPath' | 'customInstructions'>> { targets: SubagentHarnessId[]; profiles?: SubagentProfileInput[] }
+export interface SaveSubagentRequest extends SubagentConnectionInput, Partial<Pick<SubagentConfig, 'enableChunkCompaction' | 'compactTriggerPct' | 'compactKeepRecentGroups' | 'defaultMode' | 'allowModelOverride' | 'keyStorage' | 'writeRules' | 'pythonPath' | 'customInstructions'>> { profiles?: SubagentProfileInput[] }
+export interface ApplySubagentRequest extends SaveSubagentRequest { targets: SubagentHarnessId[] }
 export interface ApplySubagentResult { status: SubagentStatus; system: SystemApplyResult }
 export interface RemoveSubagentRequest { targets: SubagentHarnessId[]; removeRules?: boolean }
 export interface SubagentDiffPreview { files: ConfigDiffFile[]; warnings: string[] }
@@ -368,6 +369,7 @@ export interface ApiContract {
   'PATCH /api/settings': Route<Partial<AppSettings>, AppSettings>;
   'GET /api/switch/status': Route<void, LocalSwitchStatus>;
   'GET /api/subagent': Route<void, SubagentStatus>;
+  'PUT /api/subagent': Route<SaveSubagentRequest, SubagentStatus>;
   'GET /api/subagent/usage': Route<void, SubagentUsageResponse>;
   'POST /api/subagent/preview-diff': Route<ApplySubagentRequest, SubagentDiffPreview>;
   'POST /api/subagent/apply': Route<ApplySubagentRequest, ApplySubagentResult>;

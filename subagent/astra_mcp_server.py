@@ -42,7 +42,7 @@ from typing import Any
 # ---------------------------------------------------------------------------
 
 SERVER_NAME = "gpt-astra-subagent"
-SERVER_VERSION = "1.8.0"
+SERVER_VERSION = "1.8.1"
 DEFAULT_MODEL = os.environ.get("ASTRA_MODEL", "gpt-6.2-astra").strip() or "gpt-6.2-astra"
 LOCKED_MODEL = DEFAULT_MODEL  # v1.2 import/patch compatibility
 _STARTUP_MODEL = DEFAULT_MODEL
@@ -1326,6 +1326,39 @@ def usage(inp, out, cached=0, total=None):
             "input_tokens_details": {"cached_tokens": cached}}
 
 
+# Anthropic accepts at most four cache_control blocks across a request.
+ANTHROPIC_CACHE_BREAKPOINTS = 4
+ANTHROPIC_TAIL_CACHE_BREAKPOINTS = 2
+
+
+def _normalize_anthropic_content(content):
+    """Return a writable block list without changing message text."""
+    if isinstance(content, list):
+        return content.copy()
+    if isinstance(content, str) and content:
+        return [{"type": "text", "text": content}]
+    return []
+
+
+def _mark_anthropic_breakpoints(system, messages):
+    """Mark prefix boundaries in the translated wire turns, not in session history."""
+    blocks = [{"type": "text", "text": system}] if system else []
+    if blocks and ANTHROPIC_CACHE_BREAKPOINTS > 0:
+        blocks[0]["cache_control"] = {"type": "ephemeral"}
+    remaining = min(ANTHROPIC_TAIL_CACHE_BREAKPOINTS, ANTHROPIC_CACHE_BREAKPOINTS - len(blocks))
+    for turn in reversed(messages):
+        if remaining <= 0:
+            break
+        content = _normalize_anthropic_content(turn.get("content"))
+        if not content or not isinstance(content[-1], dict):
+            continue
+        # The last block covers the entire turn, including preceding tool results.
+        content[-1] = {**content[-1], "cache_control": {"type": "ephemeral"}}
+        turn["content"] = content
+        remaining -= 1
+    return blocks
+
+
 def _gemini_schema(schema):
     result = {k: v for k, v in schema.items() if k != "additionalProperties"}
     if "properties" in result:
@@ -1354,8 +1387,9 @@ def call_subagent_api(input_items, instructions="", tools=None, reasoning_effort
             payload.update(tools=[{"type": "function", "function": d} for d in declarations], tool_choice="auto")
     elif protocol == "anthropic-messages":
         payload = {"model": model, "messages": turns, "max_tokens": 16384}
-        if system:
-            payload["system"] = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+        blocks = _mark_anthropic_breakpoints(system, turns)
+        if blocks:
+            payload["system"] = blocks
         if tools:
             payload["tools"] = [{"name": d["name"], "description": d["description"], "input_schema": d["parameters"]} for d in declarations]
     else:

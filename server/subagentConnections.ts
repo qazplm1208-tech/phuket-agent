@@ -1,5 +1,5 @@
 import { MODEL_SLUG } from '../shared/constants.js';
-import { subagentProtocols, type ApplySubagentRequest, type SubagentConnectionInput, type SubagentProtocol } from '../shared/types.js';
+import { subagentProtocols, type SaveSubagentRequest, type SubagentConnectionInput, type SubagentProtocol } from '../shared/types.js';
 import { parseSubagentBase } from '../shared/subagentEndpoint.js';
 import { bad } from './common.js';
 import { maskApiKey, type StoredSubagentConfig, type StoredSubagentProfile } from './db.js';
@@ -28,7 +28,7 @@ function bind<T extends Connection>(c: T, required: boolean): T {
 export function resolvedConfig(c: StoredSubagentConfig, required: boolean): StoredSubagentConfig {
   return { ...bind(c, required), profiles: c.profiles.map(p => bind(p, required && p.enabled)) };
 }
-export function selectConnection<T extends Connection>(previous: T, req: SubagentConnectionInput, requireKey: boolean): T {
+export function selectConnection<T extends Connection>(previous: T, req: SubagentConnectionInput, requireKey: boolean, allowEmpty = false): T {
   const keySource = req.keySource ?? (req.switchProviderId ? 'phuket-switch' : req.apiKey ? 'manual' : previous.keySource);
   const c = { ...previous, keySource, notes: req.notes ?? previous.notes, reasoningEffort: req.reasoningEffort ?? previous.reasoningEffort,
     maxContextTokens: req.maxContextTokens ?? previous.maxContextTokens };
@@ -44,21 +44,23 @@ export function selectConnection<T extends Connection>(previous: T, req: Subagen
   const baseUrl = req.baseUrl ?? (wasManual ? previous.baseUrl : '');
   const oldModel = wasManual ? previous.model : '';
   const model = req.model ?? (req.models?.length && !req.models.includes(oldModel) ? req.models[0] : oldModel);
-  if (!parseSubagentBase(baseUrl) || !validModel(model)) throw bad('Enter a valid API base URL and model.');
   const apiKey = req.apiKey ?? (wasManual && req.keepExistingKey !== false ? previous.apiKey : '');
+  const models = [...new Set([model, ...(req.models ?? (wasManual ? previous.models : []))].filter(Boolean))];
+  const unconfigured = allowEmpty && !baseUrl && !model && !models.length && !apiKey;
+  if (!unconfigured && (!parseSubagentBase(baseUrl) || !validModel(model))) throw bad('Enter a valid API base URL and model.');
   if (apiKey && !req.apiKey) sameOrigin(baseUrl, previous.baseUrl);
   if (requireKey && !validKey(apiKey)) throw bad('Enter a manual API key.');
   return { ...c, switchProviderId: null, groupName: '', baseUrl, model, protocol: req.protocol ?? previous.protocol,
-    models: [...new Set([model, ...(req.models ?? (wasManual ? previous.models : []))])], apiKey, maskedKey: maskApiKey(apiKey) };
+    models, apiKey, maskedKey: maskApiKey(apiKey) };
 }
-export function prepareConfig(old: StoredSubagentConfig, req: ApplySubagentRequest, requireKey: boolean): StoredSubagentConfig {
-  const c = selectConnection(old, req, requireKey);
+export function prepareConfig(old: StoredSubagentConfig, req: SaveSubagentRequest, intent: 'save' | 'preview' | 'deploy'): StoredSubagentConfig {
+  const requireKey = intent === 'deploy';
+  const c = selectConnection(old, req, requireKey, intent === 'save');
   for (const k of ['enableChunkCompaction','compactTriggerPct','compactKeepRecentGroups','defaultMode','allowModelOverride','keyStorage','writeRules','pythonPath','customInstructions'] as const) {
     if (req[k] !== undefined) Object.assign(c,{ [k]: req[k] });
   }
   if (c.keySource === 'phuket-switch') c.keyStorage = 'mcp-env';
   c.targets = { ...old.targets };
-  for (const id of req.targets) c.targets[id] = true;
   if (req.profiles) c.profiles = req.profiles.map(input => {
     const prev = old.profiles.find(p => p.id.toLowerCase() === input.id.toLowerCase());
     const profile: StoredSubagentProfile = { keySource: 'manual', switchProviderId: null, maskedKey: '', apiKey: '', groupName: '', baseUrl: '', protocol: c.protocol,

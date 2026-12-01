@@ -20,11 +20,11 @@ test('Agent documents persist independently of optional Switch discovery', t => 
     assert.equal(db.get('harness').crossCategoryBoardConflict, false);
     assert.equal(db.get('subagent').baseUrl, '');
     db.set('subagent', { ...db.get('subagent'), model: 'sample' });
-    db.set('settings', { ...db.get('settings'), autoCheckUpdates: false, seenTutorialVersion: '1.0.0' });
+    db.set('settings', { ...db.get('settings'), autoCheckUpdates: false, seenTutorialVersion: APP_VERSION });
   } finally { db.close(); }
   db = new AgentDb();
   try {
-    assert.equal(db.get('settings').seenTutorialVersion, '1.0.0');
+    assert.equal(db.get('settings').seenTutorialVersion, APP_VERSION);
     assert.equal(db.get('subagent').model, 'sample');
   } finally { db.close(); }
   assert.ok(existsSync(path.join(root, '.phuket-agent', 'phuket-agent.db')));

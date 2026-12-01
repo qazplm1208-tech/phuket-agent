@@ -18,6 +18,23 @@ const manual = { keySource: 'manual', protocol: 'openai-chat', baseUrl: 'https:/
   models: ['local-model','review-model','review-model'], notes: `description ${secret}`, targets: [...ids] };
 const publicOnly = (v: unknown, ...keys: string[]) => { for (const key of keys) assert.ok(!JSON.stringify(v).includes(key), 'Raw credential in a public response'); };
 
+backendTest('saving Subagent settings persists without a client deployment', async ({api,db}) => {
+  const files = subagentPaths(), initial = db.get('subagent');
+  const rules = await api('PUT','subagent',{ compactTriggerPct: 82, customInstructions: 'First line\nSecond line' });
+  assert.equal(rules.config.baseUrl,''); assert.equal(rules.config.compactTriggerPct,82);
+  const { targets, ...connection } = manual;
+  const saved = await api('PUT','subagent',connection); publicOnly(saved,secret);
+  assert.equal(saved.config.notes,'description [REDACTED]'); assert.equal(saved.config.model,manual.model);
+  assert.deepEqual(saved.config.targets,initial.targets); assert.ok(!saved.harnesses.some((h: {installed:boolean}) => h.installed));
+  assert.ok(!fs.existsSync(files.runtime)); assert.ok(!fs.existsSync(files.codexMcp));
+  const before = db.get('subagent');
+  await api('PUT','subagent',{ targets },400); await api('PUT','subagent',{ baseUrl: 'https://different.example' },400);
+  assert.deepEqual(db.get('subagent'),before);
+  await api('POST','subagent/apply',{ targets:['codex'] }); const installed = read(files.codexMcp);
+  const changed = await api('PUT','subagent',{ model: 'next-model' });
+  assert.ok(changed.config.targets.codex); assert.equal(read(files.codexMcp),installed);
+});
+
 backendTest('manual default and profiles: preview is side-effect free; nine adapters deploy and remove only owned entries/blocks', async ({api,db}) => {
   const f = subagentPaths(), h = harnessPaths();
   const previous = ['# User rules', SUBAGENT_START, 'previous subagent rules', SUBAGENT_END, HARNESS_START, 'previous harness rules', HARNESS_END, 'User suffix', ''].join('\r\n');

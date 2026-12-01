@@ -9,10 +9,15 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import manifest from '../package.json' with { type: 'json' };
 
 const root = path.resolve(import.meta.dirname, '..');
 const file = import.meta.filename;
-const testKeys = ['fixture-only-alpha-2271', 'fixture-only-beta-7832'];
+const fixtureGroups = [
+  ['alpha','Studio Local',['alpha-small','alpha-long']], ['beta','Atlas Research',['beta-large','claude-sonnet-5-5']],
+  ['docs','Documentation',['gpt-6.2-astra']], ['design','Product Design',['design-small']], ['lab','Sandbox',['lab-runner']],
+];
+const testKeys = fixtureGroups.map(([id],i) => `fixture-only-${id}-${2271+i}`);
 const originOf = s => `http://127.0.0.1:${s.address().port}`;
 async function listen(s) { s.listen(0, '127.0.0.1'); await once(s, 'listening'); return s; }
 async function stop(s) { if (!s?.listening) return; const done = once(s, 'close'); s.close(); s.closeAllConnections(); await done; }
@@ -38,7 +43,7 @@ function fixtureFiles(home, modelsOrigin) {
   put(team+'/worklogs/ui-lead.jsonl',[{id:'round-1',round_number:1,agent_id:'ui-lead',harness_type:'astra-native',role_name:'界面专家',model:'alpha-small',task_summary:'完成界面核对',how_implemented:'逐项对照已确认的接口',files_changed:['view.tsx'],commands_run:[{command:'npm test',exit_code:0}],created_at:at}],true);
   put(team+'/messages.jsonl',[{id:'handoff-1',from_agent:'ui-lead',to_agent:'api-owner',kind:'handoff',subject:'接口确认',body:'交付已核对',created_at:at}],true);
   for (const [dir,id,model,input,cached,output] of [['sub','ui-session','alpha-small',1000,500,100],['harness','team-session','beta-large',4000,1000,400]]) put(`${dir}/sessions/${id}.json`,{session_id:id,model,protocol:'openai-chat',profile:id==='ui-session'?'default':'beta',team_id:id==='team-session'?'desktop-design':null,agent_id:'ui-lead',turns:3,total_input_tokens:input,total_cached_tokens:cached,total_output_tokens:output,updated_at:Date.now()/1000});
-  return testKeys.map((apiKey,i) => ({id:i?'beta':'alpha',groupName:i?'Atlas Research':'Studio Local',groupId:`group-${i}`,name:`Provider ${i}`,baseUrl:modelsOrigin+'/v1',protocol:i?'anthropic-messages':'openai-responses',model:i?'beta-large':'alpha-small',models:i?['beta-large']:['alpha-small','alpha-long'],apiKey}));
+  return fixtureGroups.map(([id,groupName,models],i) => ({id,groupName,groupId:`group-${i}`,name:`Provider ${i}`,baseUrl:modelsOrigin+'/v1',protocol:i?'anthropic-messages':'openai-responses',model:models[0],models,apiKey:testKeys[i]}));
 }
 function existsPid(pid) { try { process.kill(pid,0); return true; } catch (e) { if (e.code==='ESRCH') return false; throw e; } }
 function killOwned(child) {
@@ -99,8 +104,66 @@ function dom() {
   const exact = (s,v,b) => all(s,b).find(e => text(e)===v);
   const field = label => { const el=all('label.field').find(e=>text(e.querySelector('span'))===label); return el?.querySelector('input,select,textarea'); };
   const fill = (el,value) => { const proto=el instanceof HTMLSelectElement?HTMLSelectElement.prototype:el instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype; Object.getOwnPropertyDescriptor(proto,'value').set.call(el,value); el.dispatchEvent(new Event(el instanceof HTMLSelectElement?'change':'input',{bubbles:true})); };
-  return {all,one,text,exact,field,fill};
+  const inView = el => { const r = el?.getBoundingClientRect(); return !!r && r.height > 0 && r.top >= one('main').getBoundingClientRect().top && r.bottom <= innerHeight; };
+  return {all,one,text,exact,field,fill,inView};
 }
+async function exerciseModelBindings({ evaluate, wait, setField, btn, click }) {
+  const model = '模型标识', runtime = '专属运行器（Harness）', note = '模型短说明（选填）';
+  const add = () => btn('添加 / 更新');
+  const rows = () => evaluate(h => h.all('.model-binding-row').map(row => [h.text(h.one('code',row)), h.one('select',row).value, h.one('input',row).value]));
+  const editRow = (id, control, value) => evaluate((h,id,s,v) => {
+    const row = h.all('.model-binding-row').find(r => h.text(h.one('code',r))===id); h.fill(h.one(s,row),v);
+  }, id, control, value);
+  assert(await evaluate((h,groups) => {
+    const bar = h.one('.model-quick'), list = h.field('模型标识').list;
+    const choices = [...list.options].map(o => o.value);
+    return h.inView(bar) && !bar.querySelector(':disabled') && !!h.one('.binding-empty') &&
+      groups.every(([,name,models]) => {
+        const row = h.all('.model-source.detected').find(r => h.text(h.one('b',r))===name);
+        return row && !row.querySelector('select') && h.text(h.one('.badge',row))==='本机 Phuket Switch · 只读' && models.every(m => h.exact('button',m,row) && choices.includes(m));
+      });
+  }, fixtureGroups));
+  await setField('Profile 运行器','opencode'); await setField('Profile 短说明','默认回退');
+  await setField(runtime,'claude-code'); await setField(note,'临时说明'); // Both work before a slug is entered.
+  for (const invalid of ['bad slug','constructor','DEFAULT']) {
+    await setField(model,invalid); await add();
+    assert(await evaluate(h => !!h.one('.model-quick [role=alert]') && !h.one('.model-binding-row') && !h.one('.model-quick :disabled')));
+  }
+  await setField(model,'custom/review'); await add();
+  assert.deepEqual(await rows(),[['custom/review','claude-code','临时说明']]);
+  await setField(model,'CUSTOM/Review'); await setField(runtime,''); await add();
+  assert.deepEqual(await rows(),[['custom/review','','临时说明']]); // Note-only, not a second case variant.
+  await editRow('custom/review','select','astra-native');
+  await evaluate(h => h.one('button[aria-label="移除 custom/review 的绑定"]').click());
+  assert.deepEqual(await rows(),[]);
+
+  const claude = 'claude-sonnet-5-5', astra = 'gpt-6.2-astra';
+  await click('.model-source.configured button',claude);
+  assert.deepEqual(await evaluate(h => [h.field('模型标识').value,h.field('专属运行器（Harness）').value]),[claude,'astra-native']);
+  await setField(runtime,'opencode'); await setField(note,'架构审查'); await add();
+  await editRow(claude,'select','claude-code');
+  await click('.model-source.detected button',astra); await setField(runtime,'codex'); await add();
+  assert.deepEqual(await evaluate((h,...labels) => labels.map(l => h.field(l).value),model,runtime,note),['','','']);
+  await editRow(claude,'input',''); await editRow(astra,'input','编码验证');
+  const expected = [[claude,'claude-code',''],[astra,'codex','编码验证']];
+  const check = async () => {
+    assert.deepEqual(await rows(),expected);
+    assert(await evaluate((h,bindings) => bindings.every(([id,rt]) => h.exact('.model-chips button.model-bound',id+' · '+rt)),expected));
+  };
+  await check(); await click('.configured .model-chips button',claude+' · claude-code');
+  assert.equal(await evaluate(h => h.field('专属运行器（Harness）').value),'claude-code');
+  // Edit while the real PUT is outstanding (before the renderer can receive its network response).
+  assert(await evaluate(async (h,id) => {
+    h.exact('button','保存配置').click(); await Promise.resolve();
+    const field = h.one(`input[aria-label="${id} 的短说明"]`);
+    if (field.matches(':disabled') || h.one('.model-quick :disabled')) return false;
+    h.fill(field,'编码与测试'); return true;
+  },astra));
+  await wait('edits made during save remain dirty',h => !h.exact('button','保存配置').disabled && !!h.exact('.overview-strip .badge','未保存'));
+  expected[1][2]='编码与测试'; await check();
+  return check;
+}
+
 async function windowRunner() {
   const { app, BrowserWindow, ipcMain } = await import('electron');
   const url=process.env.AGENT_SMOKE_ORIGIN, tmp=process.env.AGENT_SMOKE_ROOT;
@@ -109,13 +172,13 @@ async function windowRunner() {
   app.setPath('logs',path.join(tmp,'browser','logs')); app.setPath('crashDumps',path.join(tmp,'browser','crashes'));
   const trace=s=>fs.appendFileSync(path.join(tmp,'steps.txt'),s+'\n'); trace('native paths set');
   await app.whenReady(); trace('ready');
-  const win=new BrowserWindow({width:1110,height:740,show:false,frame:false,webPreferences:{preload:path.join(root,'electron/preload.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false,backgroundThrottling:false}});
+  const win=new BrowserWindow({width:1280,height:800,useContentSize:true,enableLargerThanScreen:true,show:false,frame:false,webPreferences:{preload:path.join(root,'electron/preload.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false,backgroundThrottling:false}});
   const wc=win.webContents, errors=[], owned=new Set([process.pid]); let installed=false, appliedTheme='';
   const own=()=>{for(const p of app.getAppMetrics()) owned.add(p.pid);};
-  const capture=setInterval(own,250); let updater={status:'idle',currentVersion:'1.0.0',mode:'nsis'};
+  const capture=setInterval(own,250); let updater={status:'idle',currentVersion:manifest.version,mode:'nsis'};
   const publish=s=>{updater={...updater,...s};wc.send('updater:state',updater);return updater;};
   // Real production preload + deterministic native-only IPC; update tests never check a remote release.
-  ipcMain.handle('app:getVersion',()=> '1.0.0');
+  ipcMain.handle('app:getVersion',()=> manifest.version);
   ipcMain.handle('window:setTheme',(_event,t)=>{appliedTheme=t;}); ipcMain.handle('window:isMaximized',()=>false);
   ipcMain.handle('updater:getState',()=>updater); ipcMain.handle('updater:check',()=>publish({status:'available',latestVersion:'1.1.0'}));
   ipcMain.handle('updater:download',()=>publish({status:'downloaded'})); ipcMain.handle('updater:install',()=>{installed=true;return updater;});
@@ -144,39 +207,99 @@ async function windowRunner() {
   const dismissed=()=>wait('dialog dismissed',h=>!h.one('dialog[open]'));
   const pickClient=name=>wait('client '+name,(h,k)=>{const row=h.all('.client-row').find(x=>h.text(x.querySelector('b'))===k),box=row?.querySelector('input');if(!box || box.disabled)return false;if(!box.checked)box.click();return true;},name);
   const noSecret=async()=>{const text=await evaluate(()=>document.body.textContent);for(const secret of [...testKeys,'sample-hidden-value'])assert(!text.includes(secret),'Credential present in rendered content');};
-  const groupCards=()=>wait('both detected groups visible by default',h=>{const names=h.all('.group-card strong').map(h.text);return names.includes('Studio Local') && names.includes('Atlas Research');});
+  const groupCards=()=>wait('five detected group cards', (h,names)=>names.every(n=>h.exact('.group-card strong',n)), fixtureGroups.map(([,n])=>n));
+  const heading=name=>wait('single page heading: '+name,(h,n)=>document.querySelectorAll('h1').length===1 && !!h.exact('h1',n),name);
+  const linkedPanel=name=>wait('active panel: '+name,(h,n)=>{const t=h.exact('[role=tab][aria-selected=true]',n), p=t && document.getElementById(t.getAttribute('aria-controls'));return p?.getAttribute('role')==='tabpanel' && p.getAttribute('aria-labelledby')===t.id;},name);
+  const selectChevrons = async () => {
+    const controls = await evaluate(h => h.all('select').map(select => {
+      const style = getComputedStyle(select);
+      return {
+        label: select.getAttribute('aria-label') || h.text(select.labels[0]?.querySelector('span')),
+        appearance: style.appearance,
+        svg: style.backgroundImage.startsWith('url("data:image/svg+xml,') && style.backgroundRepeat === 'no-repeat',
+        pickerDisplay: CSS.supports('selector(select::picker-icon)') ? getComputedStyle(select, '::picker-icon').display : null,
+      };
+    }));
+    assert(controls.length > 0, 'Expected rendered selects');
+    for (const c of controls) {
+      assert.equal(c.appearance, 'none', `${c.label}: native select appearance`);
+      assert(c.svg, `${c.label}: missing single SVG chevron`);
+      if (c.pickerDisplay !== null) assert.equal(c.pickerDisplay, 'none', `${c.label}: native picker icon`);
+    }
+  };
+  const zoneFields=async()=>assert(await evaluate(h=>{
+    const controls=['总管 Profile','总管模型','总管运行器'].map(h.field), styles=controls.map(el=>getComputedStyle(el));
+    return controls.every(el=>el.getBoundingClientRect().top===controls[0].getBoundingClientRect().top) && styles.every(s=>s.height===styles[0].height && s.font===styles[0].font && s.appearance==='none' && s.backgroundImage.includes('svg') && s.backgroundImage===styles[0].backgroundImage);
+  }),'Zone Lead controls should match');
   let code=1;
   try {
-    await wc.loadURL(url+'/'); const {version}=await api('/health'); assert.equal(version,'1.0.0');
-    await title('欢迎使用 Phuket Agent · 新手使用教程'); await btn('开始使用'); await dismissed();
+    // Window decorations and OS scaling can round the native client area by a few pixels.
+    await wc.debugger.sendCommand('Emulation.setDeviceMetricsOverride',{width:1280,height:800,deviceScaleFactor:1,mobile:false});
+    await wc.loadURL(url+'/'); const {version}=await api('/health'); assert.equal(version,manifest.version);
+    await title('欢迎使用 Phuket Agent · 新手使用教程');
+    assert(await evaluate(h=>document.activeElement===h.one('dialog h2') && !h.text(h.one('.modal-foot')).includes('使用教程')), 'Tutorial should focus its title, not Close');
+    await btn('开始使用'); await dismissed();
     assert.equal((await api('/settings')).seenTutorialVersion,version); assert.equal(await evaluate(()=>localStorage.getItem('phuket-agent.seenTutorialVersion')),version);
     await reload(); await groupCards(); await wait('boot complete',h=>h.one('.breadcrumb') && h.one('.page-head')); assert.equal(await evaluate(h=>!!h.one('dialog[open]')),false);
     await click('aside footer button','使用教程'); await title('Phuket Agent · 使用教程'); await evaluate(h=>h.all('.chapter-tab')[2].click()); await btn('前往此页'); await dismissed(); await wait('tutorial jump to harness',()=>location.pathname==='/harness');
     await api('/settings','PUT',{seenTutorialVersion:'0.9.0'}); await reload(); await title(`已更新至 v${version} · 使用教程与新版亮点`); assert(await evaluate(h=>h.text(h.one('.highlight')).includes('新版亮点'))); await btn('我知道了'); await dismissed();
     assert.equal((await api('/settings')).seenTutorialVersion,version); console.log('PASS first launch, dismissal, reload, manual tutorial and update');
-    await nav('/'); await groupCards(); assert.equal(await evaluate(h=>h.text(h.one('[data-testid="switch-status"]'))),'已识别 Phuket Switch · 2 个分组');
+    await nav('/'); await heading('子代理'); await groupCards(); await linkedPanel('默认端点'); assert.equal(await evaluate(h=>h.text(h.one('[data-testid="switch-status"]'))),'已识别 Phuket Switch · 5 个分组');
+    await selectChevrons();
+    assert.deepEqual(await evaluate(()=>[innerWidth,innerHeight]),[1280,800]);
+    assert(await evaluate(h=>{
+      const side=h.one('.sidebar'), brand=h.one('.brand b'), nav=h.one('nav a[href="/harness"]');
+      const singleLine=el=>{const range=document.createRange();range.selectNodeContents(el);return range.getClientRects().length===1;};
+      return side.offsetWidth>=216 && side.offsetWidth<=224 && [brand,nav.querySelector('.nav-name'),nav.querySelector('.badge')].every(singleLine) && nav.scrollWidth<=nav.clientWidth;
+    }),'Sidebar brand and navigation must fit on one line');
+    assert(await evaluate(h=>h.all('.group-card').every(card=>parseFloat(getComputedStyle(card).padding)>=14 && parseFloat(getComputedStyle(card.querySelector('footer')).gap)>=8)));
+    assert(await evaluate(h=>h.exact('button','保存配置').disabled));
+    await setField('压缩触发阈值（%）','84');
     await wait('use detected default',(h)=>{const c=h.all('.group-card').find(e=>h.text(e).includes('Studio Local'));const b=c&&h.exact('button','设为默认',c);if(!b)return false;b.click();return true;});
-    await wait('add detected profile',(h)=>{const c=h.all('.group-card').find(e=>h.text(e).includes('Atlas Research'));const b=c&&h.exact('button','添加为跨分组 Profile',c);if(!b)return false;b.click();return true;});
+    await wait('add detected profile',(h)=>{const c=h.all('.group-card').find(e=>h.text(e).includes('Atlas Research'));const b=c&&h.exact('button','添加为 Profile',c);if(!b)return false;b.click();return true;});
     await wait('read-only profile',h=>h.field('基础地址')?.readOnly && h.field('名称')?.value==='Atlas Research');
+    await nav('/harness'); await heading('多代理编排'); await nav('/'); await heading('子代理');
+    assert(await evaluate(h=>!!h.exact('.page-head .badge','未保存') && !h.exact('button','保存配置').disabled));
+    await btn('保存配置'); await wait('subagent save finished',h=>h.exact('button','保存配置')?.disabled && !h.exact('.page-head .badge','未保存'));
+    const savedSub=await api('/subagent'); assert.equal(savedSub.config.compactTriggerPct,84); assert.equal(savedSub.config.profiles[0].switchProviderId,'beta'); assert(!savedSub.harnesses.some(c=>c.installed));
+    await reload(); await groupCards(); assert.equal(await evaluate(h=>h.field('凭据来源').value),'alpha');
     await tab('客户端部署'); await pickClient('Codex'); await btn('预览差异'); await title('部署差异'); await noSecret(); await btn('关闭预览');
     await btn('部署到客户端'); await title('部署差异'); await btn('确认部署'); await dismissed();
     const sub=await api('/subagent'); assert(sub.harnesses.find(c=>c.id==='codex').installed); assert.equal(sub.config.switchProviderId,'alpha'); assert.equal(sub.config.profiles[0].switchProviderId,'beta');
     await tab('诊断'); await btn('测试上游连接'); await title('子代理诊断结果'); assert(await evaluate(h=>h.text(h.one('dialog')).includes('连接就绪'))); await click('dialog button',''); await dismissed();
     console.log('PASS detected endpoint, cross-group profile, redacted diff, deployment and live loopback test');
-    await nav('/harness'); await groupCards(); await wait('harness active',()=>location.pathname==='/harness'); await tab('协作策略'); await checked('enableCategorySteward',false); assert(!await evaluate(h=>h.one('[name=crossCategoryBoardConflict]')!==undefined));
-    await toggle('enableCategorySteward'); await checked('crossCategoryBoardConflict',false); await setField('总管 Profile','beta'); await setField('总管模型','beta-large'); await setField('总管运行器','codex');
-    await tab('运行环境'); await wait('remove allowed runtime',h=>{const b=h.one('input[aria-label=codex]');if(!b?.checked)return false;b.click();return true;});
+    await nav('/harness'); await heading('多代理编排'); await linkedPanel('运行环境');
+    assert(await evaluate(h=>!h.one('.group-grid') && h.inView(h.one('.runtime-grid')) && h.inView(h.exact('h2','编排环境'))));
+    const runtimeStatus=(await api('/harness')).runtimes;
+    const badges=()=>evaluate(h=>h.all('.runtime').map(el=>({id:el.querySelector('code').textContent, allowed:el.querySelector('input').checked, status:h.text(el.querySelector('.badge')), muted:el.classList.contains('unavailable')})));
+    const checkBadges=async()=>{const cards=await badges(); assert.equal(cards.length,runtimeStatus.length); for(const r of runtimeStatus){const c=cards.find(c=>c.id===r.id); assert.equal(c.status,r.available?'已就绪':c.allowed?'未检测到 CLI':'未检测到'); assert.equal(c.muted,!r.available);}};
+    await checkBadges();
+    const missing=runtimeStatus.find(r=>!r.available); if(missing){const flip=()=>evaluate((h,id)=>h.one(`.runtime input[value="${id}"]`).click(),missing.id);await flip();await checkBadges();await flip();}
+    await tab('协作策略'); await checked('enableCategorySteward',false); assert(!await evaluate(h=>h.one('[name=crossCategoryBoardConflict]')!==undefined));
+    await toggle('enableCategorySteward'); await checked('crossCategoryBoardConflict',false); await setField('总管 Profile','beta'); await setField('总管模型','beta-large'); await setField('总管运行器','gemini-cli');
+    await zoneFields(); assert(await evaluate(h=>h.field('团队补充指令').rows===3)); await setField('团队补充指令','先核对范围\n再检查交付');
+    await tab('运行环境'); await wait('remove allowed runtime',h=>{const b=h.one('.runtime input[value=gemini-cli]');if(!b?.checked)return false;b.click();return true;});
+    await wait('enable harness',h=>{const b=h.one('input[aria-label="启用多代理编排"]');if(!b)return false;if(!b.checked)b.click();return true;});
     await tab('协作策略'); assert.equal(await evaluate(h=>h.field('总管运行器').value),''); await setField('总管运行器','astra-native');
-    await tab('模型绑定'); await setField('模型标识','alpha-small'); await setField('模型运行器','opencode'); await setField('模型短说明','前端审阅'); await setField('Profile 运行器','claude-code');
-    await tab('运行环境'); await wait('enable harness',h=>{const b=h.one('input[aria-label="启用多代理编排"]');if(!b)return false;if(!b.checked)b.click();return true;});
+    await tab('模型绑定'); await linkedPanel('模型绑定');
+    const checkBindings = await exerciseModelBindings({evaluate,wait,setField,btn,click});
     await btn('保存配置'); await wait('saved',h=>h.exact('button','保存配置')?.disabled && !h.text(h.one('.overview-strip')).includes('未保存'));
-    const harness=await api('/harness'); assert.equal(harness.config.enableCategorySteward,true); assert.equal(harness.config.crossCategoryBoardConflict,false); assert.equal(harness.config.stewardRuntime,'astra-native'); assert.equal(harness.config.modelRuntimes.default,'claude-code'); assert.equal(harness.config.modelRuntimes['alpha-small'],'opencode'); assert.equal(harness.config.modelNotes['alpha-small'],'前端审阅'); assert(!harness.config.allowedRuntimes.includes('codex'));
+    const harness=await api('/harness'); assert.equal(harness.config.teamInstructions,'先核对范围\n再检查交付'); assert.equal(harness.config.enableCategorySteward,true); assert.equal(harness.config.crossCategoryBoardConflict,false); assert.equal(harness.config.stewardRuntime,'astra-native'); assert(!harness.config.allowedRuntimes.includes('gemini-cli'));
+    assert.deepEqual(harness.config.modelRuntimes,{default:'opencode','claude-sonnet-5-5':'claude-code','gpt-6.2-astra':'codex'});
+    assert.deepEqual(harness.config.modelNotes,{default:'默认回退','gpt-6.2-astra':'编码与测试'});
+    await reload(); await heading('多代理编排'); await tab('模型绑定'); await linkedPanel('模型绑定'); await checkBindings();
+    assert.equal(await evaluate(h=>h.field('Profile 运行器').value),'opencode');
+    console.log('PASS editable model bindings: Profile and Switch chips, custom and note-only models, inline edits, remove, save and reload');
     await tab('客户端部署'); await pickClient('Codex'); await btn('预览差异'); await title('部署差异');
     await wait('harness.json diff',h=>{const s=h.field('文件');const o=s&&[...s.options].find(o=>o.textContent.endsWith('harness.json'));if(!o)return false;h.fill(s,o.value);return true;});
     await wait('saved policy appears in diff',h=>h.all('.comparison pre').some(p=>p.textContent.includes('"enable_category_steward": true'))); await noSecret(); await btn('关闭预览');
     await btn('部署到客户端'); await title('部署差异'); await btn('确认部署'); await dismissed(); assert((await api('/harness')).clients.find(c=>c.id==='codex').installed);
     console.log('PASS Zone Lead defaults, allowed runtime cleanup, model/Profile bindings, save, diff and deployment');
     await tab('协作监控'); await wait('newest conversation selected',h=>h.text(h.one('.conversation[aria-pressed=true]')).includes('桌面工作台')); assert((await evaluate(h=>h.text(h.one('.conversation')))).includes('桌面工作台'));
+    await click('button[aria-label="刷新监控"]','刷新');
+    await wait('open empty conversation',h=>{const el=h.all('.conversation').find(c=>h.text(c).includes('另一个项目'));if(!el)return false;el.click();return true;});
+    await wait('compact board with controls above the fold',h=>h.all('.board-empty dt').length===4 && h.inView(h.exact('button','清空整个对话')));
+    await wait('return to project',h=>{const el=h.all('.conversation').find(c=>h.text(c).includes('桌面工作台'));if(!el)return false;el.click();return true;});
     await wait('category badges',h=>h.all('.category-list button').some(x=>h.text(x).includes('frontend分区总管1 占用 · 1 卡点')) && h.all('.category-list button').some(x=>h.text(x).includes('api-contracts两层')));
     await wait('select category',h=>{const b=h.all('.category-list button').find(x=>h.text(x).startsWith('frontend'));if(!b)return false;b.click();return true;});
     await wait('scoped watch chips',h=>h.text(h.one('.watch')).includes('定向关注跨板:api-contracts') && h.all('.stream').some(x=>h.text(x).includes('build-dist')));
@@ -188,13 +311,27 @@ async function windowRunner() {
     await tab('直连总线'); assert(await evaluate(h=>h.text(h.one('.stream:last-child')).includes('接口确认'))); await tab('工作日志'); await setField('查阅代理','ui-lead'); await wait('agent worklog',h=>h.all('.stream').some(e=>h.text(e).includes('完成界面核对')));
     await btn('清空整个对话'); await title('清空整个对话？'); await btn('确认清空'); await dismissed(); assert.equal((await readBoard('desktop-design')).messages.length,0); assert.equal((await readBoard('other-work')).conversationTitle,'另一个项目');
     console.log('PASS conversation order, category isolation, watch chips, redacted feeds and both clear scopes');
-    await nav('/usage'); await wait('merged usage',h=>h.text(h.one('.kpis strong'))==='5,500'); await tab('子代理'); assert.equal(await evaluate(h=>h.text(h.one('.kpis strong'))),'1,100'); await tab('多代理编排（预览版）'); assert.equal(await evaluate(h=>h.text(h.one('.kpis strong'))),'4,400'); await tab('团队'); assert(await evaluate(h=>h.all('td').some(e=>h.text(e)==='desktop-design')));
+    await nav('/usage'); await heading('用量'); await wait('merged usage',h=>h.text(h.one('.kpis strong'))==='5,500');
+    assert(await evaluate(h=>{const colors=h.all('.legend i').map(el=>getComputedStyle(el).backgroundColor);return colors[0]!==colors[1] && ['.bar-a','.bar-b'].every((s,i)=>h.all(s).some(el=>Number(el.getAttribute('height'))>0 && getComputedStyle(el).fill===colors[i])) && h.all('.y-axis span').length===3 && !h.one('.plot-empty');}));
+    await tab('子代理'); assert.equal(await evaluate(h=>h.text(h.one('.kpis strong'))),'1,100'); await tab('多代理编排（预览版）'); assert.equal(await evaluate(h=>h.text(h.one('.kpis strong'))),'4,400'); await tab('团队'); assert(await evaluate(h=>h.all('td').some(e=>h.text(e)==='desktop-design')));
+    // Age only the temporary Harness session; lifetime totals should still be nonzero.
+    const sessionFile=path.join(tmp,'harness','sessions','team-session.json'), session=JSON.parse(fs.readFileSync(sessionFile,'utf8'));
+    fs.writeFileSync(sessionFile,JSON.stringify({...session,updated_at:Date.now()/1000-8*86400}));
+    await btn('刷新'); await wait('zero daily chart',h=>h.text(h.one('.plot-empty'))==='暂无用量记录' && h.text(h.one('.kpis strong'))==='4,400');
     await evaluate(()=>window.dispatchEvent(new KeyboardEvent('keydown',{key:'k',ctrlKey:true}))); await title('快速跳转'); await evaluate(h=>h.fill(h.one('input[aria-label="搜索页面"]'),'设置')); await evaluate(h=>h.one('input[aria-label="搜索页面"]').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))); await dismissed(); await wait('settings route',()=>location.pathname==='/settings');
-    await btn('暗色'); await wait('dark theme',()=>document.documentElement.dataset.theme==='dark'); assert.equal(appliedTheme,'dark'); assert.equal((await api('/settings')).theme,'dark');
-    await btn('亮色'); await wait('light theme',()=>document.documentElement.dataset.theme==='light'); await btn('跟随系统');
+    await heading('设置'); assert.equal(await evaluate(h=>h.all('button').filter(b=>h.text(b)==='重新检测' && b.querySelector('svg')).length),2);
+    for (const [button,theme] of [['暗色','dark'],['亮色','light']]) {
+      await btn(button); await wait('theme '+theme,(_h,t)=>document.documentElement.dataset.theme===t,theme);
+      assert.equal(appliedTheme,theme); assert.equal((await api('/settings')).theme,theme);
+      await nav('/'); await tab('默认端点'); await selectChevrons();
+      await nav('/harness'); await tab('模型绑定'); await checkBindings(); await selectChevrons();
+      await tab('协作策略'); await zoneFields(); await selectChevrons(); await nav('/settings');
+    }
+    console.log('PASS single custom select chevron on endpoints, model bindings and Zone Lead fields in light and dark themes');
+    await btn('跟随系统');
     await btn('检查更新'); await wait('release shortcut',h=>!!h.one('aside footer button[title="查看可用更新"]')); await btn('下载更新'); await btn('重启并安装'); assert(installed);
     await btn('打开使用教程'); await title('Phuket Agent · 使用教程'); await btn('我知道了'); await dismissed();
-    win.setSize(680,480); await wait('compact layout',()=>window.innerWidth<=680); assert(await evaluate(h=>{const main=h.one('main');return main.scrollWidth<=main.clientWidth+1 && document.documentElement.scrollWidth<=window.innerWidth; }));
+    await wc.debugger.sendCommand('Emulation.clearDeviceMetricsOverride'); win.setSize(680,480); await wait('compact layout',()=>window.innerWidth<=680); assert(await evaluate(h=>{const main=h.one('main');return main.scrollWidth<=main.clientWidth+1 && document.documentElement.scrollWidth<=window.innerWidth; }));
     await nav('/harness'); await tab('客户端部署'); await btn('卸载'); await title('卸载所选目标？'); await btn('确认卸载'); await dismissed();
     await wait('harness uninstalled',h=>!h.all('.client-row .badge').some(e=>h.text(e)==='已部署'));
     assert(!(await api('/harness')).clients.find(c=>c.id==='codex').installed); assert((await api('/subagent')).harnesses.find(c=>c.id==='codex').installed);
@@ -211,6 +348,9 @@ async function windowRunner() {
       await tab('跨分组 Profile'); await wait('remove offline binding',h=>{const b=h.all('button').find(x=>x.getAttribute('aria-label')==='移除 Profile Atlas Research');if(!b){const summary=h.one('.disclosure summary');summary?.click();return false;}b.click();return true;});
       await tab('客户端部署'); await pickClient('Codex'); await btn('部署到客户端'); await title('部署差异'); assert(!await evaluate(()=>document.body.textContent.includes('manual-fixture-only'))); await btn('确认部署'); await dismissed();
       const independent=await api('/subagent'); assert.equal(independent.config.keySource,'manual'); assert.equal(independent.config.model,'local-test'); assert.equal(independent.config.switchProviderId,null);
+      await nav('/harness'); await tab('模型绑定');
+      await wait('manual Profile chips and datalist without Switch',h=>h.exact('.model-source.configured button','local-test') && !h.one('.model-source.detected') && [...h.field('模型标识').list.options].some(o=>o.value==='local-test'));
+      assert(await evaluate(h=>h.one('main').scrollWidth<=h.one('main').clientWidth+1),'Model editor should fit the compact viewport');
     } finally { fs.renameSync(offline,fixture); }
     console.log('PASS independent uninstalls and manual-only deployment without a discovery database');
     await noSecret(); assert.deepEqual(errors,[]); console.log('PASS source totals, settings, theme IPC, updater, quick jump, compact layout; 0 renderer errors'); code=0;

@@ -6,6 +6,8 @@ The management API listens on loopback. Errors use `{ "error": { "code": string,
 
 `GET /api/switch/status` returns `{ installed, dbPath, groups, error? }`; `dbPath` is nullable. Group keys are masked, and unsupported protocols are flagged. No management route resolves raw credentials. The default Subagent endpoint is empty. For manual connections set `keySource: "manual"`, `baseUrl`, `apiKey`, `protocol`, `model`, optional `models` and `notes`. Protocols: `openai-responses`, `openai-chat`, `anthropic-messages`. A retained manual key cannot follow an origin change. To bind the default connection or a profile to local Switch, set `keySource: "phuket-switch"` and `switchProviderId`. Resolution is read-only and happens afresh for deployment and runtime tests. Losing the binding does not silently select another key.
 
+`PUT /api/subagent` saves configuration to the Agent database without deploying, changing targets or writing any client or user-environment files. Context and execution settings can be saved before a default endpoint is configured.
+
 Preview returns redacted before/after text. Apply and remove affect only selected MCP client entries, managed runtime files and marked rules. On-disk MCP/profile configs can contain credentials; private backups stay local. Only an explicit Subagent `testUpstream` requests the configured models endpoint. Usage merges cumulative Subagent and Harness snapshots (newest per session); worker metadata is not summed twice.
 
 ## 多代理编排（预览版）
@@ -22,6 +24,7 @@ Preview returns redacted before/after text. Apply and remove affect only selecte
 | `PATCH /api/settings` | `Partial<AppSettings>` | 200 | `AppSettings` |
 | `GET /api/switch/status` | `void` | 200 | `LocalSwitchStatus` |
 | `GET /api/subagent` | `void` | 200 | `SubagentStatus` |
+| `PUT /api/subagent` | `SaveSubagentRequest` | 200 | `SubagentStatus` |
 | `GET /api/subagent/usage` | `void` | 200 | `SubagentUsageResponse` |
 | `POST /api/subagent/preview-diff` | `ApplySubagentRequest` | 200 | `SubagentDiffPreview` |
 | `POST /api/subagent/apply` | `ApplySubagentRequest` | 200 | `ApplySubagentResult` |

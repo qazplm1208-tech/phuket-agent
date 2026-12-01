@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowRight, BookOpen, Check, Database, Layers3, ChartNoAxesColumn, Sparkles, Workflow } from 'lucide-react';
+import { ArrowRight, Check, Database, Layers3, ChartNoAxesColumn, Sparkles, Workflow } from 'lucide-react';
 import type { Page } from '../lib/display';
 import { Btn, Modal, Notice } from './ui';
 
@@ -14,7 +14,7 @@ export function TutorialModal({ mode, version, dismiss, busy, error }: { mode: T
   const [active, setActive] = useState(0);
   const title = mode === 'welcome' ? '欢迎使用 Phuket Agent · 新手使用教程' : mode === 'update' ? `已更新至 v${version} · 使用教程与新版亮点` : 'Phuket Agent · 使用教程';
   const chapter = chapters[active];
-  return <Modal title={title} eyebrow={`工作台指南  /  v${version}`} busy={busy} close={() => dismiss()} className="tutorial" footer={<><span className="row muted"><BookOpen size={14}/>使用教程</span><Btn tone="primary" icon={Check} disabled={busy} onClick={() => dismiss()}>{mode === 'welcome' ? '开始使用' : '我知道了'}</Btn></>}>
+  return <Modal title={title} focusTitle eyebrow={`工作台指南  /  v${version}`} busy={busy} close={() => dismiss()} className="tutorial" footer={<Btn tone="primary" icon={Check} disabled={busy} onClick={() => dismiss()}>{mode === 'welcome' ? '开始使用' : '我知道了'}</Btn>}>
     {mode === 'update' && <div className="highlight"><Sparkles size={19}/><div><b>新版亮点</b><p>分区总管支持按项目混用两层与三层结构；监控新增定向跨板关注与分区汇报流。</p></div></div>}
     <div className="chapters">{chapters.map((c, i) => <div className={'chapter' + (active === i ? ' open' : '')} key={c.title}><button className="chapter-tab" aria-expanded={active === i} onClick={() => setActive(i)}><span className="chapter-index">0{i + 1}</span><c.icon size={17}/><b>{c.title}</b></button>
       {i === active && <div className="chapter-body"><p>{chapter.body}</p><Btn icon={ArrowRight} disabled={busy} onClick={() => dismiss(c.path)}>前往此页</Btn></div>}</div>)}</div>{error && <Notice error>{error}</Notice>}

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.1
+
+- **Astra 子代理 Anthropic 协议缓存命中率修复（Astra MCP v1.8.1，来自 Phuket4189 / phuket-switch#3）**：在 anthropic-messages 协议下按滚动前缀策略在 system 块及最新 2 轮消息末尾打 cache_control: ephemeral 断点（总数不超过 4 个上限），将多轮工具调用场景下的缓存命中率由 3.7% 恢复至 95%+，不影响 openai-responses / openai-chat / gemini-native 链路。
+- 重做多代理编排「模型绑定」面板：顶部快捷绑定栏始终可用，可从已配置的 Profile 或本机 Phuket Switch 分组一键点选模型，指定专属 Harness（运行器）与可选短说明，并在清单中逐行编辑或移除绑定。
+- 左侧边栏加宽至 `220px`，品牌名「Phuket Agent」及「多代理编排」与「预览版」徽章保持单行显示。
+- 运行器卡片用文字标明「已就绪」或「未检测到」，选中缺失的运行器时提示「未检测到 CLI」。本机分组不再重复平铺；子代理首页新增「保存配置」按钮与「未保存」徽章。
+- 隐藏 Chromium 的 `select::picker-icon`，修复亮色与暗色主题下的双下拉箭头。协作监控空态更紧凑；每日用量图补充空态提示与纵轴刻度，以青绿和蓝色区分来源；教程弹窗打开时聚焦标题，改善键盘和读屏体验。
+
 ## 1.0.0
 
 - **独立 Electron 桌面工作台**：采用青翠绿配色的现代极简主题，可切换亮色与暗色。默认使用独立数据目录 `~/.phuket-agent` 和本地端口 `15730`，不依赖 CC Switch，也不绑定特定目标站点。

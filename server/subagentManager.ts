@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
-import type { ApplySubagentRequest, ApplySubagentResult, RemoveSubagentRequest, SubagentDiffPreview, SubagentStatus, SubagentTestRequest, SubagentTestResult } from '../shared/types.js';
+import type { ApplySubagentRequest, ApplySubagentResult, RemoveSubagentRequest, SaveSubagentRequest, SubagentDiffPreview, SubagentStatus, SubagentTestRequest, SubagentTestResult } from '../shared/types.js';
 import { parseSubagentBase, subagentApiRoot } from '../shared/subagentEndpoint.js';
 import { bad, elapsed, isRecord, missing, now } from './common.js';
 import { commitFiles, managedText, subagentPaths, type Plan } from './configFiles.js';
@@ -18,8 +18,8 @@ export function getSubagentStatus(db: AgentDb): SubagentStatus {
   return { config, ...publicStrings({ python, userEnvHasKey: !!userKey, runtimeScriptPath: subagentPaths().runtime,
     harnesses: harnessStates(c, python.executable ?? 'python', config), updatedAt: now() }, keys) };
 }
-function prepare(db: AgentDb, input: ApplySubagentRequest, preview: boolean) {
-  const req = v.applySubagent.parse(input), c = prepareConfig(db.get('subagent'), req, !preview);
+function settings(db: AgentDb, req: SaveSubagentRequest, intent: 'save' | 'preview' | 'deploy') {
+  const c = prepareConfig(db.get('subagent'), req, intent);
   const keys = secrets(db, [...configKeys(c), readAstraUserEnvKey() ?? '']);
   // Redact labels before persistence, while both old and replacement credentials are known.
   c.customInstructions = scrub(c.customInstructions ?? '', keys);
@@ -28,6 +28,17 @@ function prepare(db: AgentDb, input: ApplySubagentRequest, preview: boolean) {
     if ('name' in p) p.name = scrub(p.name, keys);
     if ([p.model, p.baseUrl, ...p.models, p.switchProviderId ?? '', ...('id' in p ? [p.id] : [])].some(s => scrub(s, keys) !== s)) throw bad('Do not put credentials in identifiers or endpoints.');
   }
+  return { c, keys };
+}
+export function saveSubagentConfig(db: AgentDb, input: SaveSubagentRequest): SubagentStatus {
+  const { c } = settings(db, v.saveSubagent.parse(input), 'save');
+  const stored = forStorage(c);
+  if (!isDeepStrictEqual(stored, db.get('subagent'))) db.set('subagent', { ...stored, updatedAt: now() });
+  return getSubagentStatus(db);
+}
+function prepare(db: AgentDb, input: ApplySubagentRequest, preview: boolean) {
+  const req = v.applySubagent.parse(input), { c, keys } = settings(db, req, preview ? 'preview' : 'deploy');
+  for (const id of req.targets) c.targets[id] = true;
   const python = detectPython(c.pythonPath);
   if (!preview && !python.meetsMinimum) throw bad(python.error!);
   const plan = installPlan(req.targets, c, python.executable ?? 'python', fs.readFileSync(bundledScript(), 'utf8'), keys);
