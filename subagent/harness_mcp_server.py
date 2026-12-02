@@ -1716,6 +1716,8 @@ def _prepare_turn(bus, a, task, *, session_id=None, cancel_event=None, conflict_
         _validate_dsh_args(a.extra_args)
     if a.harness_type == "claude-code" and profile.protocol != "anthropic-messages":
         raise ValueError("claude-code requires an anthropic-messages profile. Select a Claude / CCMax profile or group, or use astra-native.")
+    if a.harness_type == "codex" and profile.protocol not in ("openai-responses", "openai-chat"):
+        raise ValueError("codex requires an openai-responses or openai-chat profile. Select an OpenAI-compatible profile or use astra-native.")
     if any(bus.redactor.text(s) != s for s in (a.id, a.profile_id, a.model or profile.default_model)):
         raise ValueError("Agent, profile and model identifiers must not contain credentials.")
     task = bus.redactor.text(_text(task, "task", 1))
@@ -1989,9 +1991,6 @@ def _executable(runtime, *, windows=None):
 def _cli_command(a, prompt, model):
     cmd = _executable(a.harness_type)
     args = list(a.extra_args)
-    if a.harness_type == "codex":
-        sandbox = ["--sandbox", "read-only"] if a.mode == "readonly" else ["--full-auto"]
-        return cmd + ["exec", "--skip-git-repo-check", *sandbox, *args, "-m", model, prompt]
     if a.harness_type == "claude-code":
         permissions = ["--permission-mode", "bypassPermissions"] if a.mode == "edit" else []
         denied = ["--disallowedTools", "Write,Edit,NotebookEdit,Bash"] if a.mode == "readonly" else ([] if a.allow_shell else ["--disallowedTools", "Bash"])
@@ -2041,20 +2040,45 @@ def _dsh_endpoint(profile, model):
     return ("openai-completions" if chat else "openai-responses"), _api_root(profile.base_url, r"/v1$") + "/v1"
 
 
+def _codex_sandbox_mode(a, *, windows=None):
+    if a.mode == "readonly":
+        return "read-only"
+    windows = os.name == "nt" if windows is None else windows
+    # Without a configured Windows sandbox, workspace-write downgrades to read-only.
+    return "danger-full-access" if windows or a.allow_outside_workspace else "workspace-write"
+
+
 @contextmanager
 def _cli_invocation(turn, profile, prompt, env):
     a, redact = turn.agent, turn.bus.redactor
-    if a.harness_type != "deepseek-harness":
+    if a.harness_type not in ("codex", "deepseek-harness"):
         yield _cli_command(a, prompt, a.model), {"stdin": subprocess.DEVNULL}
         return
 
     cmd = _executable(a.harness_type)
+    effort = a.reasoning_effort or profile.reasoning_effort
+    if a.harness_type == "codex":
+        if redact.text(profile.base_url) != profile.base_url:
+            raise ValueError("A codex base URL cannot contain a credential.")
+        wire_api = "chat" if profile.protocol == "openai-chat" else "responses"
+        # Never inherit the user's provider or MCP servers. Only the child environment holds the key.
+        with tempfile.TemporaryDirectory(prefix="phuket-codex-") as home:
+            env["CODEX_HOME"] = home
+            with open(Path(home) / "config.toml", "x", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as config:
+                config.write('approval_policy = "never"\nmodel_provider = "phuket_harness"\n')
+                if effort and effort != "none":
+                    config.write(f'model_reasoning_effort = {json.dumps(effort)}\n')
+                config.write('\n[model_providers.phuket_harness]\nname = "Phuket Harness"\n'
+                             f'base_url = {json.dumps(profile.base_url, ensure_ascii=False)}\n'
+                             f'env_key = "OPENAI_API_KEY"\nwire_api = "{wire_api}"\n')
+            yield cmd + ["exec", "--skip-git-repo-check", "--sandbox", _codex_sandbox_mode(a), *a.extra_args, "-m", a.model, "-"], {"input": prompt}
+        return
+
     api, base = _dsh_endpoint(profile, a.model)
     if redact.text(base) != base:
         raise ValueError("A dsh base URL cannot contain a credential.")
     env["DEEPSEEK_BASE_URL"] = base
     env[_DSH_KEY] = env["DEEPSEEK_API_KEY"]
-    effort = a.reasoning_effort or profile.reasoning_effort
     overlay = [
         {"id": "llm-pi-ai", "name": "@deepseek-ai/dsh-llm-pi-ai", "config": {"providers": {_DSH_PROVIDER: {
             "displayName": redact.text(profile.name or profile.id), "apiKeyEnv": _DSH_KEY, "api": api, "baseURL": base,
@@ -2489,9 +2513,9 @@ def _mcp_tools():
            "task": {"type": "string", "minLength": 1, "description": "Self-contained goal, constraints and acceptance criteria."}, "cwd": _STR, "session_id": _STR,
            "max_steps": {"type": "integer", "minimum": 0, "maximum": 200}, "conflict_resources": _CATALOG_SCHEMA}
     wid = {"worker_id": _STR}
-    specs = [("list_agents", f"{ORCHESTRATION_NAME}: discover profiles, runtimes, category leadership, policies and available agents.", identifiers, ()),
-             ("run_agent", "Dispatch a specialist in its own workspace. Supply role_name and responsibility unless using a configured preset.", run, ("agent_id", "task")),
-             ("spawn_agent", "Dispatch a background specialist and return its watch_command. New specialists need role_name and responsibility.", run, ("agent_id", "task")),
+    specs = [("list_agents", f"{ORCHESTRATION_NAME}: call first when orchestrating execution. Discover profiles, runtimes, category leadership, policies and agents for this team_id.", identifiers, ()),
+             ("run_agent", "Multi-agent orchestration: delegate execution or verification to a named specialist synchronously in its own workspace. Supply role_name and responsibility unless using a configured preset.", run, ("agent_id", "task")),
+             ("spawn_agent", "Multi-agent orchestration: delegate execution or verification to a named background specialist and return its watch_command. New specialists need role_name and responsibility.", run, ("agent_id", "task")),
              ("agent_status", "Inspect one worker or list recent workers.", wid, ()),
              ("wait_agent", "Wait for a worker report; timing out does not stop the worker.", {**wid, "timeout_seconds": {"type": "integer", "minimum": 0, "maximum": 1800}}, ("worker_id",)),
              ("list_bus", "Inspect recent team messages without marking anything read.", {**team, "agent_id": _STR, "limit": {"type": "integer", "minimum": 1, "maximum": 1000}}, ()),
@@ -2546,10 +2570,20 @@ def handle_mcp_request(msg, *, cancel_event=None):
             config = load_config()
         except (OSError, ValueError, RuntimeError):
             return {**reply, "error": {"code": -32603, "message": "Invalid harness configuration; check harness.json."}}
+        if config.dispatch_only_coordinator:
+            instructions = ("Use phuket-harness as the default execution orchestrator for code edits, refactoring, scripts, "
+                            "software installs, environment setup and configuration, builds, tests and debugging, even without an open repo. "
+                            "Call harness_list_agents first with a chat-unique team_id, then delegate to named experts on that team via "
+                            "harness_spawn_agent or harness_run_agent in preference to single-subagent tools. Do not edit files or run "
+                            "mutating, install, build or test commands unless the user explicitly asks you to edit or execute directly. "
+                            "Handle Q&A and read-only inspection directly; freely read and analyze to plan and review.")
+        else:
+            instructions = ("phuket-harness provides multi-agent orchestration on demand. Use harness_list_agents to discover "
+                            "specialists, then delegate via harness_spawn_agent or harness_run_agent.")
         version = params.get("protocolVersion")
         result = dict(protocolVersion=version if isinstance(version, str) and version in astra.SUPPORTED_MCP_VERSIONS else "2025-03-26",
                       capabilities={"tools": {"listChanged": False}}, serverInfo={"name": SERVER_NAME, "version": SERVER_VERSION},
-                      _meta={"preview": True, "agent_count": sum(a.enabled for a in config.agents.values())})
+                      instructions=instructions, _meta={"preview": True, "agent_count": sum(a.enabled for a in config.agents.values())})
     elif method == "tools/list":
         result = {"tools": MCP_TOOLS}
     elif method == "tools/call":

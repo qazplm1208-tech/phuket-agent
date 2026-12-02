@@ -7,6 +7,7 @@ const limit = (c: SubagentConfig) => c.maxContextTokens.toLocaleString('en-US');
 const modelPolicy = (c: SubagentConfig) => c.allowModelOverride
   ? 'Free model selection: use astra_list_profiles to inspect cross-group profiles and selectable models. On astra_run_task or astra_spawn_worker, explicitly select a model with model="<slug>" and/or choose profile="<id>". A unique model automatically routes to its group. Omit both on continuation to keep the session connection. Spawn parallel workers across different groups, profiles and models with disjoint files and sessions. Watch them together with one background --wait-worker ID1 ID2 command.'
   : 'Model overrides are disabled. Use astra_list_profiles to inspect the catalog; omit profile and model when resuming, including sessions saved under a previous default.';
+const delegation = 'Delegate execution and verification, including implementation, refactoring, scripts, software installs, environment setup, builds, tests and debugging, even without an open repo. When phuket-harness is active in the same session, prefer phuket-harness (harness_spawn_agent / harness_run_agent) by default. Use gpt-astra-subagent as fallback or when the user explicitly requests a single Astra worker.';
 const alignment = '执行子代理先读代码。动代码前必须与上一层级（主代理）确认未明确的实现细节、边界和验收标准，核对好细节再开工，不得盲猜。';
 const crlfBytes = (s: string) => Buffer.byteLength(s.replace(/\r?\n/g, '\r\n'));
 function fitNotes(s: string, room: number) {
@@ -62,9 +63,9 @@ const nativeTools = `- astra_run_task: run a synchronous brief with task and abs
 - astra_compact_session: use session_id and force=true for an early handoff. With all_over_limit=true and no ID, scan all sessions and compact only those strictly over the requested limit.`;
 
 export function renderSubagentRules(c: SubagentConfig, id: SubagentHarnessId) {
-  if (id === 'antigravity') return block(`# Planner and coding subagent workflow
+  if (id === 'antigravity') return block(`# Planner and execution subagent workflow
 
-You are the planner and reviewer. Delegate implementation, refactoring, debugging and verification to the gpt-astra-subagent MCP server. Handle planning, user discussion and brief read-only inspection directly. Browser or image tasks belong to an appropriate specialist. If the configured executor is unavailable, report the failure instead of silently changing providers.
+${delegation} You are the planner and reviewer. Handle planning, user discussion and read-only inspection directly. Browser or image tasks belong to an appropriate specialist. If the configured executor is unavailable, report the failure instead of silently changing providers.
 
 ${nativeSettings(c)}
 
@@ -83,14 +84,15 @@ Review final_response, files_changed, commands_run (including exit codes), and t
   // Cursor prepends 59 CRLF bytes of MDC front matter in subagentHarnesses; reserve the final newline too.
   const max = (id === 'windsurf' ? 1400 : id === 'cursor' ? 1740 - 59 : 1800) - 2;
   const selection = c.allowModelOverride
-    ? 'Free model selection: astra_list_profiles lists groups/models. Pass profile="<id>" and/or model="<slug>"; a unique model routes to its group.'
-    : 'Model overrides are disabled. Inspect defaults with astra_list_profiles.';
-  const parallel = c.allowModelOverride ? ' across different groups/profiles/models' : '';
-  const brief = `gpt-astra-subagent: astra_run_task or astra_spawn_worker takes absolute cwd, files and tests. Review diff and command exits.
+    ? 'astra_list_profiles: profile="<id>" or model="<slug>"; unique models route to group.'
+    : 'Model overrides off. See astra_list_profiles.';
+  const parallel = c.allowModelOverride ? ' across groups/models' : '';
+  const brief = `Delegate implementation, scripts, installs, setup, builds and tests (repo or not). Active phuket-harness takes priority; use gpt-astra-subagent as fallback or for an explicit single-worker request.
+astra_run_task/astra_spawn_worker: absolute cwd, scope, checks. Review diff/exits.
 ${alignment}
-${selection} Reuse session_id from astra_list_sessions(cwd=...); omit profile/model on resume. Default: ${clip(c.model, 100)} (${c.protocol}), ${c.defaultMode}/${c.reasoningEffort}.
-max_steps=0 is unlimited. Run parallel workers${parallel} with disjoint files and sessions. Launch watch_command in a background shell (one --wait-worker ID1 ID2 for multiple); end your turn immediately. Do not poll. Only without a background shell use astra_wait_worker or astra_worker_status.
-Auto compaction at ${c.compactTriggerPct}%. Finish phases with astra_compact_session(session_id=..., mode="chunk", label=..., summary=...). ${c.enableChunkCompaction ? 'Use compact_context(action="set_limit", max_context_tokens=...) up to 1,000,000.' : 'Model-initiated compaction is disabled.'} Use readonly for inspections.`;
+${selection} Default: ${clip(c.model, 48)} (${c.protocol}), ${c.defaultMode}/${c.reasoningEffort}. Resume session_id via astra_list_sessions(cwd=...); omit profile/model.
+max_steps=0: unlimited. Parallel workers${parallel}: separate files/sessions. Background watch_command (one --wait-worker ID1 ID2); end turn, no polls. No background shell: astra_wait_worker/astra_worker_status.
+Auto compact ${c.compactTriggerPct}%. Close phases: astra_compact_session(session_id=..., mode="chunk", label=..., summary=...). ${c.enableChunkCompaction ? 'compact_context(action="set_limit", max_context_tokens=...) up to 1,000,000.' : 'Model-initiated compaction disabled.'} Inspect in readonly.`;
   const catalog = profileCatalog(c, max - crlfBytes(block(brief)));
   const body = brief + catalog, remaining = Math.max(0, max - crlfBytes(block(body)));
   return block(body + fitNotes(notes(c), remaining));
@@ -100,6 +102,8 @@ export function renderSubagentSkill(c: SubagentConfig) {
   return `---\nname: gpt-astra-orchestrator\ndescription: >-\n  Plan, delegate and verify workspace tasks with ${c.model} via ${c.protocol}.\n---
 
 # Subagent orchestration playbook
+
+${delegation}
 
 ${nativeSettings(c)}
 

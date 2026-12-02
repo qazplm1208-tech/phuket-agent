@@ -9,6 +9,7 @@ import { harnessPaths, jsonText } from './configFiles.js';
 import { harnessStates } from './subagentHarnesses.js';
 import { saveHarness, storedHarnessConfig } from './validation.js';
 import { subagentHarnessIds, type HarnessBusSnapshot, type HarnessStatus, type HarnessWorklogResponse, type SubagentUsageResponse } from '../shared/types.js';
+import { HARNESS_END } from './harnessRules.js';
 import { renderHarnessRules, renderHarnessSkill, strictAntiChatterPreview } from './harnessTemplates.js';
 import { renderSubagentRules } from './subagentTemplates.js';
 const secret='opaque-default-credential', extra='opaque-extra-credential', providerKey='opaque-provider-credential';
@@ -32,19 +33,33 @@ backendTest('hybrid Zone Lead and direct-worker rules, skill and prompt; CRLF bu
   const long = '目录📁'.repeat(1000), model = 'x'.repeat(256);
   const input = { ...db.get('subagent'), model, notes: 'review', models: [model], customInstructions: long };
   const sub = { ...input, profiles: Array.from({length: 20}, (_,i) => ({ ...input, id: `role-${i}`, name: '审查', enabled: true, notes: '图'.repeat(200) })) };
+  // Mix ordinary bound models/notes with oversized rows that cannot all fit in a compact catalog.
+  sub.profiles[0] = { ...sub.profiles[0], id: 'review', model: 'review-model', models: [], notes: 'Review diffs' };
+  sub.profiles[1] = { ...sub.profiles[1], id: 'setup', model: 'setup-model', models: [], notes: 'Configure hosts' };
+  const profiles = sub.profiles.map(p => ({ ...p, isDefault: false }));
   const caps = (id: string) => id === 'windsurf' ? 1400 : id === 'cursor' ? 1740 : id === 'antigravity' ? Infinity : 1800;
   const bytes = (value: string) => Buffer.byteLength((value + '\n').replace(/\r?\n/g, '\r\n'));
-  const subSnippets = harnessStates(sub, 'python');
-  for (const id of subagentHarnessIds) {
-    const rule = renderSubagentRules(sub,id); assert.match(rule,/上一层级/);
-    assert.ok(bytes(rule) <= caps(id)); assert.ok(bytes(subSnippets.find(h => h.id === id)!.rulesSnippet) <= caps(id));
-  }
+  const subSizes = harnessStates(sub, 'python').map(({ id, rulesSnippet }) => {
+    const rule = renderSubagentRules(sub, id);
+    const opening = rule.split('\n').find(line => line && !line.startsWith('<!--') && !line.startsWith('#'))!;
+    assert.match(opening, /^Delegate /);
+    for (const term of ['implementation', 'scripts', 'installs', 'setup', 'builds', 'tests', 'gpt-astra-subagent', 'fallback']) assert.ok(opening.includes(term), term);
+    assert.match(opening, /prefer phuket-harness|phuket-harness takes priority/);
+    if (id === 'antigravity') assert.match(opening, /harness_spawn_agent.*harness_run_agent/);
+    assert.match(rule, /上一层级/);
+    assert.match(rule, /\nProfiles \(ID/);
+    if (caps(id) === 1800) assert.match(rule, /review-model \/ Review diffs\nsetup .*setup-model \/ Configure hosts/);
+    const n = bytes(rulesSnippet); // Includes Cursor's client-supplied MDC header.
+    assert.ok(n <= caps(id), `${id}: ${n}`);
+    return `${id}=${n}`;
+  });
+  t.diagnostic(`Subagent CRLF bytes: ${subSizes.join(', ')}`);
   for (const enableCategorySteward of [false, true]) {
     const saved: HarnessStatus = await api('PUT','harness',{ dispatchOnlyCoordinator: true, enableCategorySteward, crossCategoryBoardConflict: false,
-      maxPeerMessagesPerTurn: 12, maxMessagesPerPair: 10,
-      stewardProfileId: 'review', stewardModel:'review-model', stewardRuntime:'codex', modelRuntimes:{ 'review-model':'codex' }, teamInstructions:long });
+      autoRecordWorklog: true, enableConflictBoard: true, strictAntiChatter: true, maxPeerMessagesPerTurn: 12, maxMessagesPerPair: 10,
+      stewardProfileId: 'review', stewardModel: 'review-model', stewardRuntime: 'codex',
+      modelRuntimes: { 'review-model': 'codex', 'setup-model': 'claude-code' }, teamInstructions: long });
     const config = saved.config;
-    const profiles = sub.profiles.map(p => ({ ...p, isDefault:false }));
     const skill = renderHarnessSkill(config,profiles), preview = strictAntiChatterPreview(config);
     assert.equal(preview,saved.strictPromptPreview);
     const rules = subagentHarnessIds.map(id => ({ id, rule: renderHarnessRules(config,id,profiles) }));
@@ -59,8 +74,37 @@ backendTest('hybrid Zone Lead and direct-worker rules, skill and prompt; CRLF bu
         assert.match(value,/blockers directly to coordinator|直接上报主代理/); assert.match(value,/is_steward=true/);
       } else { assert.doesNotMatch(value,/is_steward=true/); assert.match(value,/coordinator|主代理/); }
     }
-    const sizes = rules.map(({ id, rule }) => { const n=bytes(rule); assert.ok(n<=caps(id),`${id}: ${n}`); return `${id}=${n}`; });
+    const sizes = rules.map(({ id, rule }) => {
+      const heading = '# 多代理编排（预览版） · phuket-harness\n';
+      assert.ok(rule.includes(heading), id);
+      const [gate, params] = rule.split(heading)[1].split('\n');
+      assert.match(gate, /^(?:DEFAULT|默认必须).*harness_list_agents.*harness_spawn_agent.*harness_run_agent/);
+      assert.match(gate, /scripts.*installs.*setup|脚本.*安装.*环境搭建/);
+      assert.match(gate, /repo or not|未打开工作区/);
+      assert.match(gate, /over single-subagent tools|单子代理工具.*优先使用 phuket-harness/);
+      assert.match(gate, /Do not edit files or run mutating\/install\/build\/test commands|不得直接写入或编辑文件.*安装、构建、测试命令/);
+      assert.match(params, /team_id.*conversation_title/);
+      const cap = caps(id), n = bytes(rule);
+      assert.ok(n <= cap, `${id}: ${n}`);
+      const catalogAt = rule.indexOf('\nAllowed Harnesses: ');
+      assert.ok(catalogAt > 0, `${id}: missing catalog`);
+      const fixed = bytes(rule.slice(0, catalogAt) + '\n' + HARNESS_END);
+      if (id === 'windsurf') assert.ok(fixed <= 1250, `Windsurf fixed body: ${fixed}`);
+      if (cap === 1800) {
+        assert.ok(cap - fixed >= 450, `${id}: only ${cap - fixed} bytes for catalog`);
+        const catalog = rule.slice(catalogAt);
+        for (const term of ['Models & Notes:', 'review=review-model [codex]', 'setup=setup-model [claude-code]', 'review: Review diffs', 'setup: Configure hosts']) assert.ok(catalog.includes(term), `${id}: ${term}`);
+      }
+      return `${id}=${n}`;
+    });
     t.diagnostic(`Harness CRLF bytes (steward ${enableCategorySteward}): ${sizes.join(', ')}`);
+  }
+  const onDemand = { ...db.get('harness'), dispatchOnlyCoordinator: false };
+  for (const compact of [false, true]) {
+    const [gate] = strictAntiChatterPreview(onDemand, compact).split('\n');
+    assert.match(gate, /^(?:On demand|按需编排)/);
+    assert.match(gate, /code, scripts, installs, setup or verification|代码修改、脚本、软件安装、环境搭建或测试验证/);
+    assert.doesNotMatch(gate, /Do not edit|不得直接写入/);
   }
 });
 

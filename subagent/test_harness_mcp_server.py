@@ -1,5 +1,6 @@
 """Offline integration and unit tests for the standalone preview harness."""
 import concurrent.futures
+import hashlib
 import json
 import os
 import shutil
@@ -101,9 +102,11 @@ class HarnessTests(unittest.TestCase):
                 self.assert_private(path.read_text(encoding="utf-8"))
 
     def test_stdio_initialize_notification_and_exact_tool_schemas(self):
-        for count in (0, 2):
+        # Cover the implicit default, then toggle the explicit policy without changing the roster.
+        for count, dispatch_only in ((0, True), (2, True), (2, False)):
             if count:
-                self.configure([agent(FRONT), agent(BACK), agent(QA, enabled=False)])
+                self.configure([agent(FRONT), agent(BACK), agent(QA, enabled=False)], dispatch_only_coordinator=dispatch_only,
+                               profiles=[profile()])
             messages = [{"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
                         {"method": "notifications/initialized"}, {"id": 2, "method": "tools/list"}]
             proc = subprocess.run([sys.executable, "-I", "-S", "-B", "-u", str(h.SCRIPT)], cwd=self.root,
@@ -114,6 +117,19 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(init["result"]["serverInfo"], {"name": "phuket-harness", "version": h.SERVER_VERSION})
             self.assertEqual(init["result"]["_meta"], {"preview": True, "agent_count": count})
             self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
+            instructions = init["result"]["instructions"]
+            self.assertIsInstance(instructions, str)
+            for term in ("phuket-harness", "harness_list_agents", "harness_spawn_agent", "harness_run_agent"):
+                self.assertIn(term, instructions)
+            if dispatch_only:
+                for term in ("default execution orchestrator", "scripts", "installs", "setup", "without an open repo",
+                             "harness_list_agents first", "chat-unique team_id", "in preference to single-subagent tools",
+                             "Do not edit files or run", "unless the user explicitly asks", "freely read and analyze"):
+                    self.assertIn(term, instructions)
+            else:
+                self.assertIn("on demand", instructions)
+                self.assertNotIn("default execution orchestrator", instructions)
+                self.assertNotIn("Do not edit", instructions)
             schema = tools["result"]["tools"]
             discovery = next(t for t in schema if t["name"] == "harness_list_agents")
             self.assertIn("多代理编排（phuket-harness）", discovery["description"])
@@ -810,15 +826,18 @@ class HarnessTests(unittest.TestCase):
         entry = package / "codex.js"
         entry.touch()
         astra._write_json_atomic(package / "package.json", {"bin": {"codex": "codex.js"}})
-        a = h.Agent.parse(agent(FRONT, harness_type="codex"))
+        self.configure([agent(FRONT, harness_type="codex", model="fixture-model")])
+        turn = h._prepare(h.HarnessPeerBus(), FRONT, "Inspect the contract.")
         prompt = 'Resolve "schema" & verify %PATH% with the API owner.'
         with patch.object(shutil, "which", side_effect={"codex.exe": None, "codex": str(shim), "node.exe": sys.executable}.get):
-            argv = h._cli_command(a, prompt, "fixture-model")
-            self.assertEqual(argv[:3], [sys.executable, str(entry), "exec"])
-            self.assertEqual(argv[-1], prompt)
+            with h._cli_invocation(turn, turn.bus.profiles["default"], prompt, {}) as (argv, stdin):
+                self.assertEqual(argv[:3], [sys.executable, str(entry), "exec"])
+                self.assertEqual(argv[-3:], ["-m", "fixture-model", "-"])
+                self.assertNotIn(prompt, argv)
+                self.assertEqual(stdin, {"input": prompt})
             (package / "package.json").unlink()
             with self.assertRaisesRegex(ValueError, "batch launcher"):
-                h._cli_command(a, prompt, "fixture-model")
+                h._executable("codex")
 
     def test_gui_install_dirs_and_npm_shims_with_empty_path(self):
         posix_dirs = h._install_dirs(False)
@@ -981,6 +1000,106 @@ class HarnessTests(unittest.TestCase):
                 self.assertEqual(result["profile"], "ccmax")
         self.assert_clean_storage()
 
+    def test_codex_sandbox_modes(self):
+        for mode, outside, posix, windows in (("readonly", False, "read-only", "read-only"),
+                                              ("readonly", True, "read-only", "read-only"),
+                                              ("edit", False, "workspace-write", "danger-full-access"),
+                                              ("edit", True, "danger-full-access", "danger-full-access")):
+            with self.subTest(mode=mode, allow_outside_workspace=outside):
+                a = h.Agent.parse(agent(FRONT, mode=mode, allow_outside_workspace=outside))
+                self.assertEqual(h._codex_sandbox_mode(a, windows=False), posix)
+                self.assertEqual(h._codex_sandbox_mode(a, windows=True), windows)
+
+    def test_codex_rejects_incompatible_profiles_before_dispatch(self):
+        for protocol in ("anthropic-messages", "gemini-native"):
+            self.configure([], profiles=[{**profile(), "protocol": protocol}], default_runtime="codex")
+            for dispatch in (h.harness_run_agent, h.harness_spawn_agent):
+                with self.subTest(protocol=protocol, dispatch=dispatch.__name__), self.assertRaisesRegex(ValueError, "codex requires an openai-responses or openai-chat profile"):
+                    dispatch(agent_id=FRONT, role_name="UI reviewer", responsibility="Verify UI changes.", profile="review", task="Review.")
+            self.assertFalse(h.HarnessPeerBus().roster())
+
+    def test_codex_private_provider_config_and_long_stdin(self):
+        user_home = self.root / ".codex"
+        user_home.mkdir()
+        user_config = user_home / "config.toml"
+        original = b'model_provider = "custom"\n[mcp_servers.phuket-harness]\ncommand = "do-not-run"\n'
+        user_config.write_bytes(original)
+        base = 'https://offline.invalid/"relay-\U0001f4c1"/v1'
+        task = 'Inspect "schema" & %PATH%.\n' + "0123456789" * 4000 + "\n检查"
+        # A real child verifies the complete UTF-8 task made it through the stdin pipe on this OS.
+        probe = ("import hashlib, sys; sys.stdin.reconfigure(encoding='utf-8'); "
+                 "print(hashlib.sha256(sys.stdin.read().rpartition('[TASK]\\n')[2].encode()).hexdigest())")
+        cmd = [sys.executable, "-I", "-S", "-c", probe]
+        homes, real_run = [], subprocess.run
+        for protocol, wire, agent_effort, effective in (("openai-responses", "responses", None, "medium"),
+                                                       ("openai-chat", "chat", "high", "high"),
+                                                       ("openai-responses", "responses", "none", None)):
+            with self.subTest(protocol=protocol, effort=agent_effort):
+                self.configure([agent(FRONT, harness_type="codex", profile_id="review", allow_peer_messaging=False)],
+                               profiles=[{**profile(), "protocol": protocol, "base_url": base}], enable_conflict_board=False)
+
+                def launch(argv, **kw):
+                    env = kw["env"]
+                    home = Path(env["CODEX_HOME"])
+                    self.assertNotEqual(home, user_home)
+                    self.assertNotIn(home, homes)
+                    homes.append(home)
+                    config = home / "config.toml"
+                    self.assertEqual(list(home.iterdir()), [config])
+                    raw = config.read_text(encoding="utf-8")
+                    self.assert_private(raw)
+                    self.assertNotIn("mcp_servers", raw)
+                    if os.name != "nt":
+                        self.assertEqual(stat.S_IMODE(home.stat().st_mode), 0o700)
+                        self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
+                    root = {"approval_policy": "never", "model_provider": "phuket_harness"}
+                    if effective:
+                        root["model_reasoning_effort"] = effective
+                    provider = {"name": "Phuket Harness", "base_url": base, "env_key": "OPENAI_API_KEY", "wire_api": wire}
+                    if sys.version_info >= (3, 11):
+                        import tomllib
+                        self.assertEqual(tomllib.loads(raw), {**root, "model_providers": {"phuket_harness": provider}})
+                    else:  # Python 3.10 has no stdlib TOML parser.
+                        lines = [f'{k} = {json.dumps(v, ensure_ascii=False)}' for k, v in root.items()]
+                        lines.append("[model_providers.phuket_harness]")
+                        lines.extend(f'{k} = {json.dumps(v, ensure_ascii=False)}' for k, v in provider.items())
+                        self.assertEqual([line for line in raw.splitlines() if line], lines)
+                    self.assertEqual((env["OPENAI_API_KEY"], env["OPENAI_BASE_URL"]), (OTHER, base))
+                    sandbox = "danger-full-access" if os.name == "nt" else "workspace-write"
+                    self.assertEqual(argv, cmd + ["exec", "--skip-git-repo-check", "--sandbox", sandbox, "-m", "repo-model", "-"])
+                    self.assertNotIn("stdin", kw)
+                    return real_run(argv, **kw)
+
+                with patch.dict(os.environ, CODEX_HOME=str(user_home)), patch.object(h, "_executable", return_value=cmd), patch.object(subprocess, "run", side_effect=launch):
+                    result = self.tool("run_agent", agent_id=FRONT, task=task, **({"reasoning_effort": agent_effort} if agent_effort else {}))
+                    self.assertEqual(os.environ["CODEX_HOME"], str(user_home))
+                self.assertEqual(result["final_response"].strip(), hashlib.sha256(task.encode()).hexdigest())
+                self.assertFalse(homes[-1].exists())
+                self.assertEqual(user_config.read_bytes(), original)
+
+    def test_codex_refuses_credential_url_and_cleans_home_on_timeout(self):
+        preset = agent(FRONT, harness_type="codex", profile_id="review", allow_peer_messaging=False)
+        self.configure([preset], profiles=[{**profile(), "base_url": "https://offline.invalid/" + OTHER}], enable_conflict_board=False)
+        with patch.object(h, "_executable", return_value=[sys.executable]), patch.object(tempfile, "TemporaryDirectory") as tmp, patch.object(subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "base URL cannot contain a credential"):
+                h.harness_run_agent(agent_id=FRONT, task="Inspect.")
+            tmp.assert_not_called()
+            run.assert_not_called()
+        self.configure([preset], profiles=[profile()], enable_conflict_board=False)
+        homes = []
+
+        def timeout(argv, **kw):
+            home = Path(kw["env"]["CODEX_HOME"])
+            self.assertTrue((home / "config.toml").is_file())
+            homes.append(home)
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+
+        with patch.object(h, "_executable", return_value=[sys.executable]), patch.object(subprocess, "run", side_effect=timeout):
+            with self.assertRaisesRegex(ValueError, "External CLI timed out"):
+                h.harness_run_agent(agent_id=FRONT, task="Inspect.")
+        self.assertFalse(homes[0].exists())
+        self.assert_clean_storage()
+
     def test_dsh_headless_stdin_overlay_and_transport(self):
         base = "https://offline.invalid/gateway"
         task = '审查输出 "quoted" & %PATH%\n--profile bogus\n' + "0123456789" * 4000
@@ -1107,7 +1226,7 @@ class HarnessTests(unittest.TestCase):
                     self.assertEqual(env["PHUKET_HARNESS_TEAM_ID"], "release")
                     self.assertEqual(Path(env["PHUKET_HARNESS_BUS_DIR"]), self.data / "bus" / "release")
                     self.assertEqual(Path(env["PHUKET_HARNESS_SCRIPT"]), h.SCRIPT)
-                    prompt = kw["input"] if runtime == "deepseek-harness" else next(v for v in argv if "[TASK]" in v)
+                    prompt = kw["input"] if runtime in ("deepseek-harness", "codex") else next(v for v in argv if "[TASK]" in v)
                     self.assertIn("Review `GET /health` & verify", prompt)
                     self.assertIn("PRE-START UPPER-TIER ALIGNMENT", prompt.partition("[TASK]")[0])
                     self.assertIn("immediate upper tier, 主代理（Coordinator）", prompt.partition("[TASK]")[0])
@@ -1119,7 +1238,9 @@ class HarnessTests(unittest.TestCase):
                     self.assertIn("a & b", argv)
                     if runtime == "codex":
                         self.assertEqual(argv[1:5], ["exec", "--skip-git-repo-check", "--sandbox", "read-only"])
-                        self.assertEqual(argv[-3:], ["-m", "selected-model", prompt])
+                        self.assertEqual(argv[-3:], ["-m", "selected-model", "-"])
+                        self.assertNotIn("--full-auto", argv)
+                        self.assertNotIn(prompt, argv)
                     elif runtime == "claude-code":
                         self.assertEqual(argv[1:5], ["-p", prompt, "--output-format", "text"])
                         self.assertEqual(argv[argv.index("--model") + 1], "selected-model")
@@ -1144,7 +1265,10 @@ class HarnessTests(unittest.TestCase):
                        default_profile=profile("default", EMBEDDED), profiles=[profile()])
         real_run = subprocess.run
         def dispatch(argv, *, env, **kwargs):
-            self.assertIn("--full-auto", argv)
+            self.assertEqual(argv[1:5], ["exec", "--skip-git-repo-check", "--sandbox",
+                                         "danger-full-access" if os.name == "nt" else "workspace-write"])
+            self.assertEqual(argv[-3:], ["-m", "repo-model", "-"])
+            self.assertNotIn("--full-auto", argv)
             directory = env["PHUKET_HARNESS_BUS_DIR"]
             def bridge(*args):
                 return real_run([sys.executable, "-I", "-S", "-B", "-u", str(h.SCRIPT), *args, "--bus-dir", directory],
@@ -1176,7 +1300,7 @@ class HarnessTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not found"):
                 h.harness_run_agent(agent_id=FRONT, task="run")
         def fail(argv, **kw):
-            self.assertNotIn("--peer-send", str(argv))
+            self.assertNotIn("--peer-send", kw["input"])
             self.assertNotIn("PHUKET_HARNESS_PEER_PORT", kw["env"])
             return subprocess.CompletedProcess(argv, 7, KEY, "Failure: " + KEY)
         with patch.object(shutil, "which", return_value=sys.executable), patch.object(subprocess, "run", side_effect=fail):
@@ -1284,7 +1408,7 @@ class HarnessTests(unittest.TestCase):
         def run(argv, *, env, **kw):
             self.assertEqual(env["PHUKET_HARNESS_CATEGORY"], "desktop-ui")
             self.assertEqual(json.loads(env["PHUKET_HARNESS_WATCH_CATEGORIES"]), ["android-gpu"])
-            prompt = next(v for v in argv if "[TASK]" in v)
+            prompt = kw["input"]
             self.assertIn("vite build", prompt)
             self.assertIn("--board-release", prompt)
             self.assertIn("--category desktop-ui", prompt)

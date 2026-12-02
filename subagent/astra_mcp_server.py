@@ -3105,6 +3105,10 @@ def main() -> None:
                     "protocolVersion": proto_ver,
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+                    "instructions": ("gpt-astra-subagent delegates execution and verification to configured subagent models via "
+                                     "astra_run_task or astra_spawn_worker. When phuket-harness multi-agent orchestration "
+                                     "is active in the same session, prefer phuket-harness by default; use Astra as a "
+                                     "fallback or when the user explicitly requests a single Astra worker."),
                     "_meta": {"model": _default_model(), "api_format": DEFAULT_PROTOCOL, "profile_count": profile_count},
                 },
             )

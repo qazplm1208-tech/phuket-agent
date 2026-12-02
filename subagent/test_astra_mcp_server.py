@@ -56,6 +56,12 @@ class AstraTests(unittest.TestCase):
         self.assertEqual(init['serverInfo']['version'], astra.SERVER_VERSION)
         self.assertEqual(len(tools), 7)
         self.assertEqual(init['_meta'], {'model': 'custom-8b', 'api_format': 'openai-chat', 'profile_count': 1})
+        instructions = init['instructions']
+        self.assertIsInstance(instructions, str)
+        for term in ('gpt-astra-subagent', 'execution and verification', 'astra_run_task', 'astra_spawn_worker',
+                     'prefer phuket-harness', 'same session', 'fallback'):
+            self.assertIn(term, instructions)
+        self.assertNotIn(os.environ['ASTRA_API_KEY'], instructions)
         self.assertEqual({t['name'] for t in tools}, {'astra_run_task', 'astra_spawn_worker', 'astra_worker_status', 'astra_wait_worker', 'astra_list_sessions', 'astra_compact_session', 'astra_list_profiles'})
         for t in tools:
             self.assertIn('custom-8b (openai-chat)', t['description'])

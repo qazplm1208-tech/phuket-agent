@@ -1,5 +1,5 @@
 import { harnessRuntimeTypes, type HarnessConfig } from './types.js';
-export const APP_VERSION = '1.0.2';
+export const APP_VERSION = '1.0.3';
 export const SUBAGENT_VERSION = '1.8.1';
 export const HARNESS_VERSION = '1.0.0-preview';
 export const DEFAULT_SERVER_PORT = 15730;
