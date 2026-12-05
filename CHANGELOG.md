@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.4
+
+- **默认启用 OpenAI Responses WebSocket 长连接（Astra MCP v1.8.2）**：RFC 6455 客户端仅依赖 Python 标准库，兼容 `python -I -S`，支持 HTTP `CONNECT` 代理、TLS 证书校验、可取消的读取轮询和连接池复用。设置 `ASTRA_RESPONSES_TRANSPORT=http` 可切回 HTTP SSE。
+- **增量 `previous_response_id` 续接与自动回退**：多步工具调用与同会话续聊复用连接，跳过服务端已有的模型输出，只发送新增的工具结果或用户消息。上下文压缩、历史前缀变化或上一响应为 `incomplete` 时，下一步发送完整历史；若生成前收到 `previous_response_not_found`，则新建连接全量重试一次。DeepSeek、Grok 等不支持 WebSocket 的模型直接使用 HTTP SSE；端点拒绝升级或首次请求在返回事件前断开时，也自动回退到 HTTP SSE。
+- **Codex 运行器默认启用 WebSocket**：`phuket-harness` 为兼容的 OpenAI `openai-responses` 配置生成临时 `CODEX_HOME/config.toml` 时写入 `supports_websockets = true`；`openai-chat` 和已知不兼容的分组或模型不写入此项。
+
 ## 1.0.3
 
 - **强化多代理编排触发与 MCP 顶层指令**：全部 9 个客户端的规则（含紧凑模板）均在首行明确默认优先触发 `phuket-harness` 多代理编排，适用于代码修改、独立脚本、软件安装、环境搭建、构建、测试与调试，不限于已打开的工作区。`phuket-harness` 与 `gpt-astra-subagent` 的 MCP `initialize` 响应新增不含密钥的 `instructions`；两者同时启用时，单子代理默认让位于多代理编排，避免规则冲突。

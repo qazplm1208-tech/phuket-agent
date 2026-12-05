@@ -10,15 +10,18 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import copy
 import fnmatch
 import hashlib
 import html
 import http.client
+import ipaddress
 import json
 import math
 import os
 import re
 import shutil
+import socket
 import ssl
 import stat
 import subprocess
@@ -32,7 +35,7 @@ import urllib.request
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
@@ -42,7 +45,7 @@ from typing import Any
 # ---------------------------------------------------------------------------
 
 SERVER_NAME = "gpt-astra-subagent"
-SERVER_VERSION = "1.8.1"
+SERVER_VERSION = "1.8.2"
 DEFAULT_MODEL = os.environ.get("ASTRA_MODEL", "gpt-6.2-astra").strip() or "gpt-6.2-astra"
 LOCKED_MODEL = DEFAULT_MODEL  # v1.2 import/patch compatibility
 _STARTUP_MODEL = DEFAULT_MODEL
@@ -55,6 +58,10 @@ VALID_PROTOCOLS = ("openai-responses", "openai-chat", "anthropic-messages", "gem
 DEFAULT_PROTOCOL = os.environ.get("ASTRA_PROTOCOL", "openai-responses").strip().lower()
 if DEFAULT_PROTOCOL not in VALID_PROTOCOLS:
     DEFAULT_PROTOCOL = "openai-responses"
+DEFAULT_RESPONSES_TRANSPORT = os.environ.get("ASTRA_RESPONSES_TRANSPORT", "websocket").strip().lower()
+if DEFAULT_RESPONSES_TRANSPORT not in ("websocket", "http"):
+    DEFAULT_RESPONSES_TRANSPORT = "websocket"
+NON_WS_MODELS = re.compile(r"deepseek|kimi|glm|zhipu|moonshot|qwen|minimax|grok", re.I)
 DEFAULT_BASE_URL = os.environ.get("ASTRA_BASE_URL", "").strip().rstrip("/")
 VALID_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 DEFAULT_EFFORT = (os.environ.get("ASTRA_DEFAULT_REASONING_EFFORT", "").strip() or os.environ.get("ASTRA_REASONING_EFFORT", "max")).strip().lower()
@@ -1019,11 +1026,16 @@ class ToolExecutor:
 
 
 # ---------------------------------------------------------------------------
-# Native OpenAI Responses API Client (Streaming SSE + JSON fallback)
+# Native OpenAI Responses API Client (persistent WebSocket, HTTP SSE/JSON fallback)
 # ---------------------------------------------------------------------------
 
 def _open_api_request(req):
     return urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS)
+
+
+# An embedder replacing either HTTP hook owns the transport (also used by offline tests).
+_DEFAULT_OPEN_API_REQUEST = _open_api_request
+_DEFAULT_URLOPEN = urllib.request.urlopen
 
 
 class _ContextLengthError(RuntimeError):
@@ -1048,11 +1060,431 @@ def _echoes_api_key(value, key: str) -> bool:
     return isinstance(value, list) and any(_echoes_api_key(v, key) for v in value)
 
 
+def _responses_stream_event(obj, event=None):
+    """Only a terminal event commits output, tool calls and usage (on either wire)."""
+    if not isinstance(obj, dict):
+        return None
+    event = obj.get("type") or event
+    response = obj.get("response")
+    if event in ("error", "response.failed"):
+        error = [obj.get("code"), obj.get("message"), obj.get("error"),
+                 response.get("error") if isinstance(response, dict) else None]
+        if _context_length_detail(json.dumps(error)):
+            raise _ContextLengthError("Responses API context length exceeded")
+        # A provider error/close reason can echo Authorization or the request body.
+        raise RuntimeError("Responses API stream error")
+    if event in ("response.completed", "response.incomplete") and isinstance(response, dict):
+        response.setdefault("status", event.split(".")[1])
+        return response
+    return None
+
+
+class _WsHandshakeError(Exception):
+    def __init__(self, status: int, detail: str):
+        self.status, self.detail = status, detail  # detail is local text, never an upstream body/reason.
+        super().__init__(f"WebSocket handshake: {status} ({detail})")
+
+
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_WS_POLL_SECONDS = .25
+_WS_CONNECT_TIMEOUT = 10
+_WS_IDLE_TTL = 90
+_WS_POOL_MAX = 16
+_WS_POOL_LOCK = threading.Lock()
+_WS_POOL = {}  # Only idle connections. A checked-out socket has exactly one reader/writer.
+_WS_UNSUPPORTED = set()  # (ws_url, model); never blacklist a credential or an entire relay.
+_WS_UNSUPPORTED_MAX = 128
+
+
+def _ws_proxy(parts):
+    host = parts.hostname.rstrip(".").lower()
+    try:
+        address = ipaddress.ip_address(host)
+        loopback = (getattr(address, "ipv4_mapped", None) or address).is_loopback
+    except ValueError:
+        loopback = host == "localhost" or host.endswith(".localhost")
+    if loopback or urllib.request.proxy_bypass(parts.netloc):
+        return None
+    proxy = urllib.request.getproxies().get("https" if parts.scheme == "wss" else "http")
+    if not proxy:
+        return None
+    try:
+        url = urlsplit(proxy if "://" in proxy else "http://" + proxy)
+        if url.scheme != "http" or not url.hostname:
+            raise ValueError
+        _ = url.port
+    except ValueError:
+        # Never downgrade a TLS proxy to plaintext, or put its URL in an error.
+        raise OSError("WebSocket requires an HTTP CONNECT proxy") from None
+    return url
+
+
+def _ws_poll(deadline, operation, *args):
+    # The socket's short timeout is a cancellation poll, not the API/upgrade timeout.
+    while True:
+        _check_cancelled()
+        if time.monotonic() >= deadline:
+            raise TimeoutError("WebSocket operation timed out")
+        try:
+            return operation(*args)
+        except TimeoutError:
+            continue
+
+
+def _replay_reasoning(item):
+    if item.get("type") == "reasoning" and item.get("encrypted_content"):
+        return {"type": "reasoning", "summary": item.get("summary") or [], "encrypted_content": item["encrypted_content"]}
+    return None
+
+
+def _replay_text(response):
+    return _extract_output_text(response.get("output") or []) or response.get("output_text", "")
+
+
+def _replay_call(item):
+    return {"type": "function_call", "call_id": item.get("call_id"), "name": item.get("name", ""),
+            "arguments": item.get("arguments", "{}")}
+
+
+class _WsOutputReplay:
+    """Match the last response's verbatim or stateless output, once per original output item."""
+    def __init__(self, response):
+        self.sources = {}
+        self.call_ids = set()
+        output = response.get("output") or []
+        messages = []
+        for i, item in enumerate(output):
+            self._record(item, (i,))  # Some clients append response["output"] verbatim.
+            normalized = _replay_reasoning(item)
+            if item.get("type") == "message":
+                messages.append(i)
+            if item.get("type") == "function_call":
+                normalized = _replay_call(item)
+                cid = normalized["call_id"]
+                self.call_ids.add(cid if isinstance(cid, str) and cid else None)
+            if normalized is not None and normalized != item:
+                self._record(normalized, (i,))
+        if text := _replay_text(response):
+            # Astra folds all message blocks into one assistant item (also supports output_text-only relays).
+            self._record({"role": "assistant", "content": text}, tuple(messages) or (len(output),))
+
+    @staticmethod
+    def _key(item):
+        # No references into mutable output returned to the caller; encrypted items can be large.
+        return hashlib.sha256(json.dumps(item, sort_keys=True, separators=(",", ":")).encode("ascii")).digest()
+
+    def _record(self, item, slots):
+        self.sources.setdefault(self._key(item), []).append(slots)
+
+    def new_inputs(self, tail):
+        if None in self.call_ids:
+            return None  # The session loop assigns a local ID to a call that came without a usable ID.
+        remaining, used = [], set()
+        candidates = {key: iter(slots) for key, slots in self.sources.items()}
+        for i, item in enumerate(tail):
+            if item.get("role") in ("developer", "system", "user"):
+                # An identical assistant message *after* a new turn is not a replay of the old one.
+                return remaining + tail[i:]
+            if item.get("type") != "function_call_output":  # Client tool results are always new.
+                matches = candidates.get(self._key(item), ())
+                slots = next((s for s in matches if used.isdisjoint(s)), None)
+                if slots is not None:
+                    used.update(slots)
+                    continue
+                # An edited call with the same ID cannot coexist with the server's original.
+                if item.get("type") == "function_call" and item.get("call_id") in self.call_ids:
+                    return None
+            remaining.append(item)
+        return remaining
+
+
+def _ws_missing_previous(obj):
+    if not isinstance(obj, dict) or obj.get("type") not in ("error", "response.failed"):
+        return False
+    response = obj.get("response")
+    if isinstance(response, dict) and response.get("output"):
+        return False
+    errors = (obj, obj.get("error"), response.get("error") if isinstance(response, dict) else None)
+    return any(isinstance(e, dict) and e.get("code") == "previous_response_not_found" for e in errors)
+
+
+class _ResponsesWebSocketConn:
+    """RFC 6455 text client. Raw buffered reads retain partial frames across cancellation polls."""
+    def __init__(self, sock):
+        self.sock = sock
+        self.buffer = bytearray()
+        self.received_event = False
+        self.last_response_id = None
+        self.last_history_snapshot = []
+        self.last_output_replay = None
+        self.last_tools_json = self.last_reasoning_json = None
+
+    @classmethod
+    def open(cls, ws_url, key, cache_key):
+        parts = urlsplit(ws_url)
+        secure = parts.scheme == "wss"
+        try:
+            host = parts.hostname.encode("idna").decode("ascii")
+        except UnicodeError:
+            raise OSError("Invalid WebSocket hostname") from None
+        authority = f"[{host}]" if ":" in host else host
+        port = parts.port if parts.port is not None else (443 if secure else 80)
+        target = f"{authority}:{port}"
+        proxy = _ws_proxy(parts)
+        address = (proxy.hostname, proxy.port if proxy.port is not None else 80) if proxy else (host, port)
+        timeout = min(_WS_CONNECT_TIMEOUT, HTTP_TIMEOUT_SECONDS)
+        _check_cancelled()
+        conn = cls(socket.create_connection(address, timeout=timeout))
+        try:
+            conn.sock.settimeout(_WS_POLL_SECONDS)
+            if proxy:
+                headers = [f"CONNECT {target} HTTP/1.1", f"Host: {target}"]
+                if proxy.username is not None:
+                    auth = unquote(proxy.username) + ":" + unquote(proxy.password or "")
+                    headers.append("Proxy-Authorization: Basic " + base64.b64encode(auth.encode()).decode("ascii"))
+                status, _ = conn._http_headers(headers)
+                if status != 200 or conn.buffer:
+                    raise OSError("WebSocket proxy tunnel rejected")  # Not an origin upgrade rejection.
+            if secure:
+                _check_cancelled()
+                conn.sock = ssl.create_default_context().wrap_socket(conn.sock, server_hostname=host, do_handshake_on_connect=False)
+                _ws_poll(time.monotonic() + timeout, conn.sock.do_handshake)
+            nonce = base64.b64encode(os.urandom(16)).decode("ascii")
+            path = quote(parts.path or "/", safe="/%:;=@!$&'()*+,-._~")
+            headers = [f"GET {path} HTTP/1.1", f"Host: {target if parts.port is not None else authority}",
+                       "Upgrade: websocket", "Connection: Upgrade", f"Sec-WebSocket-Key: {nonce}",
+                       "Sec-WebSocket-Version: 13", "Authorization: " + " ".join(("Bearer", key)),
+                       "OpenAI-Beta: responses_websockets=2026-02-06", f"User-Agent: {SERVER_NAME}/{SERVER_VERSION}"]
+            if cache_key:
+                headers.append("session_id: " + cache_key)
+            status, reply = conn._http_headers(headers)
+            if status != 101:
+                raise _WsHandshakeError(status, "upgrade rejected")
+            accept = base64.b64encode(hashlib.sha1((nonce + _WS_GUID).encode("ascii"), usedforsecurity=False).digest()).decode("ascii")
+            if (reply.get("sec-websocket-accept") != accept or reply.get("upgrade", "").lower() != "websocket"
+                    or "upgrade" not in [t.strip().lower() for t in reply.get("connection", "").split(",")]
+                    or "sec-websocket-extensions" in reply or "sec-websocket-protocol" in reply):
+                raise _WsHandshakeError(status, "invalid upgrade headers")
+            return conn
+        except BaseException:
+            conn.close()
+            raise
+
+    def close(self):
+        self.sock.close()
+
+    def _write(self, data):
+        view = memoryview(data)
+        deadline = time.monotonic() + HTTP_TIMEOUT_SECONDS
+        while view:
+            sent = _ws_poll(deadline, self.sock.send, view[:65536])
+            if not sent:
+                raise ConnectionError("WebSocket closed")
+            view = view[sent:]
+
+    def _fill(self, deadline):
+        chunk = _ws_poll(deadline, self.sock.recv, 65536)
+        if not chunk:
+            raise ConnectionError("WebSocket closed")
+        self.buffer.extend(chunk)
+
+    def _read(self, n):
+        deadline = time.monotonic() + HTTP_TIMEOUT_SECONDS
+        while len(self.buffer) < n:
+            self._fill(deadline)
+        data = self.buffer[:n]
+        del self.buffer[:n]
+        return data
+
+    def _http_headers(self, lines):
+        self._write(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+        deadline = time.monotonic() + min(_WS_CONNECT_TIMEOUT, HTTP_TIMEOUT_SECONDS)
+        while (end := self.buffer.find(b"\r\n\r\n")) == -1:
+            if len(self.buffer) > 65536:
+                raise _WsHandshakeError(0, "oversize HTTP headers")
+            self._fill(deadline)
+        if end > 65536:
+            raise _WsHandshakeError(0, "oversize HTTP headers")
+        status_line, *fields = self._read(end + 4)[:-4].decode("latin-1").split("\r\n")
+        status = re.fullmatch(r"HTTP/1\.[01] ([0-9]{3})(?: .*)?", status_line)
+        if not status:
+            raise _WsHandshakeError(0, "invalid HTTP status")
+        result = {}
+        for field in fields:
+            name, sep, value = field.partition(":")
+            if not sep:
+                raise _WsHandshakeError(0, "invalid HTTP headers")
+            name = name.lower()
+            result[name] = (result[name] + "," if name in result else "") + value.strip()
+        return int(status[1]), result
+
+    def _send_frame(self, opcode, data):
+        size = len(data)
+        if size < 126:
+            length = bytes([128 | size])
+        elif size < 65536:
+            length = b"\xfe" + size.to_bytes(2, "big")
+        else:
+            length = b"\xff" + size.to_bytes(8, "big")
+        mask = os.urandom(4)
+        masked = bytearray(data)
+        # Apply each mask byte in bulk; a response.create can contain megabytes of history.
+        for i, k in enumerate(mask):
+            masked[i::4] = masked[i::4].translate(bytes(b ^ k for b in range(256)))
+        self._write(bytes([128 | opcode]) + length + mask + masked)
+
+    def _messages(self):
+        fragments = None
+        size = 0
+        while True:
+            _check_cancelled()
+            first, second = self._read(2)
+            fin, opcode, n = first & 128, first & 15, second & 127
+            if first & 112 or second & 128 or opcode not in (0, 1, 8, 9, 10) or (opcode >= 8 and (not fin or n > 125)):
+                raise RuntimeError("Invalid WebSocket frame")
+            if n >= 126:
+                width = 2 if n == 126 else 8
+                n = int.from_bytes(self._read(width), "big")
+                if n < (126 if width == 2 else 65536) or n >= 1 << 63:
+                    raise RuntimeError("Invalid WebSocket frame length")
+                size += width
+            size += n + 2
+            if size > MAX_RESPONSE_BYTES:
+                raise RuntimeError("Upstream WebSocket stream too large")
+            data = self._read(n)
+            if opcode == 8:
+                status = int.from_bytes(data[:2], "big")
+                if n == 1 or (n >= 2 and not (1000 <= status <= 1003 or 1007 <= status <= 1014 or 3000 <= status <= 4999)):
+                    raise RuntimeError("Invalid WebSocket close frame")
+                try:
+                    data[2:].decode("utf-8")
+                except UnicodeError:
+                    raise RuntimeError("Invalid WebSocket close reason") from None
+                self._send_frame(8, data[:2])  # Acknowledge status; never expose remote reason text.
+                raise ConnectionError("WebSocket closed")
+            if opcode == 9:
+                self._send_frame(10, data)
+            elif opcode == 10:
+                continue
+            elif (opcode == 0) != (fragments is not None):
+                raise RuntimeError("Invalid WebSocket continuation")
+            else:
+                if fragments is None:
+                    fragments = data
+                else:
+                    fragments.extend(data)
+                if fin:
+                    yield fragments
+                    fragments = None
+
+    def create(self, payload, key):
+        self.received_event = False
+        history = payload["input"]
+        tools = json.dumps(payload.get("tools"), sort_keys=True)
+        reasoning = json.dumps(payload.get("reasoning"), sort_keys=True)
+        request = {"type": "response.create", **payload}
+        del request["stream"]
+        prefix_len = len(self.last_history_snapshot)
+        if (self.last_response_id and self.last_tools_json == tools and self.last_reasoning_json == reasoning
+                and len(history) > prefix_len and history[:prefix_len] == self.last_history_snapshot):
+            tail = copy.deepcopy(history[prefix_len:])
+            snapshot = self.last_history_snapshot + tail  # Keep the *full*, unfiltered caller history for step N+1.
+            delta = self.last_output_replay.new_inputs(tail)
+            if delta:
+                request.update(previous_response_id=self.last_response_id, input=delta)
+            else:
+                request["input"] = snapshot  # Nothing new (or a conflicting call ID): replay without a parent.
+        else:
+            snapshot = copy.deepcopy(history)
+            request["input"] = snapshot
+        self._send_frame(1, dump(request).encode("utf-8"))
+        for data in self._messages():
+            try:
+                obj = json.loads(data.decode("utf-8"))
+            except ValueError:
+                raise RuntimeError("Invalid Responses WebSocket event") from None
+            if not self.received_event and "previous_response_id" in request and _ws_missing_previous(obj):
+                # Explicit rejection *before* generation. Use the existing one-shot fresh-socket/full-input retry.
+                raise ConnectionError("Responses WebSocket continuation not found")
+            self.received_event = True  # Any other event (including response.created) rules out automatic replay.
+            result = _responses_stream_event(obj)
+            if result is not None:
+                if _echoes_api_key(result, key):
+                    raise RuntimeError("Upstream echoed the request credential; response discarded.")
+                completed = obj.get("type") == "response.completed" and result.get("status") == "completed"
+                self.last_response_id = result.get("id") if completed else None
+                self.last_output_replay = _WsOutputReplay(result) if self.last_response_id else None
+                self.last_history_snapshot = snapshot if self.last_response_id else []
+                self.last_tools_json, self.last_reasoning_json = tools, reasoning
+                return result
+
+
+def _ws_remember_unsupported(endpoint):
+    with _WS_POOL_LOCK:
+        if endpoint not in _WS_UNSUPPORTED and len(_WS_UNSUPPORTED) >= _WS_UNSUPPORTED_MAX:
+            _WS_UNSUPPORTED.pop()
+        _WS_UNSUPPORTED.add(endpoint)
+
+
+def _ws_put(pool_key, conn):
+    with _WS_POOL_LOCK:
+        # Concurrent turns on a key are allowed, but only one idle socket is retained.
+        if pool_key in _WS_POOL:
+            _WS_POOL.pop(pool_key)[1].close()
+        elif len(_WS_POOL) >= _WS_POOL_MAX:
+            _WS_POOL.pop(next(iter(_WS_POOL)))[1].close()
+        _WS_POOL[pool_key] = (time.monotonic(), conn)
+
+
+def _try_responses_websocket(url, model, payload, key, cache_key, logger):
+    """Return None only for a pre-delivery HTTP fallback. A response ID never leaves its socket."""
+    ws_url = urlsplit(url)._replace(scheme="wss" if url.startswith("https:") else "ws").geturl()
+    endpoint = (ws_url, model)
+    pool_key = (ws_url, hashlib.sha256(key.encode()).digest(), model, cache_key)
+    with _WS_POOL_LOCK:
+        cutoff = time.monotonic() - _WS_IDLE_TTL
+        for stale in [k for k, (idle, _) in _WS_POOL.items() if idle <= cutoff]:
+            _WS_POOL.pop(stale)[1].close()
+        if endpoint in _WS_UNSUPPORTED:
+            return None
+        _, conn = _WS_POOL.pop(pool_key, (None, None))
+    reused = conn is not None
+    for attempt in range(2 if reused else 1):
+        try:
+            _check_cancelled()
+            if conn is None:
+                conn = _ResponsesWebSocketConn.open(ws_url, key, cache_key)
+            result = conn.create(payload, key)
+            _check_cancelled()
+            logger(f"API OK attempt={attempt + 1} model={model} api_format=openai-responses transport=websocket")
+            _ws_put(pool_key, conn)
+            conn = None  # Ownership transferred to pool.
+            return result
+        except _WsHandshakeError as exc:
+            # A definitive upgrade rejection is a capability signal, unlike e.g. 401, 429 or 503.
+            if 200 <= exc.status < 300 or exc.status in (400, 403, 404, 405, 406, 410, 415, 426, 501):
+                _ws_remember_unsupported(endpoint)
+        except OSError as exc:
+            if conn is not None and conn.received_event:
+                raise RuntimeError("Responses WebSocket disconnected before a terminal event") from None
+            if reused and attempt == 0:
+                continue  # Stale idle socket. Retry once from the full replayable history.
+            if not reused and conn is not None and isinstance(exc, (ConnectionError, ssl.SSLEOFError, ssl.SSLZeroReturnError)):
+                _ws_remember_unsupported(endpoint)  # Upgraded, then closed on the first create, with zero events.
+        finally:
+            if conn is not None:
+                conn.close()
+                conn = None
+        return None
+
+
 def _api_request(protocol, model, payload, logger, cache_key=None, *, base_url: str | None = None, api_key: str | None = None):
     url = build_api_url(DEFAULT_BASE_URL if base_url is None else base_url, protocol, model)
     key = _validate_api_key(resolve_api_key() if api_key is None else api_key)
     header = {"anthropic-messages": "x-api-key", "gemini-native": "x-goog-api-key"}.get(protocol, "Authorization")
-    req = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), method="POST",
+    if cache_key and (not isinstance(cache_key, str) or not re.fullmatch(r"[\x20-\x7e]+", cache_key)):
+        raise ValueError("Invalid session_id header.")
+    req = urllib.request.Request(url, method="POST",
                                  headers={"Content-Type": "application/json", "User-Agent": f"{SERVER_NAME}/{SERVER_VERSION}",
                                           "Accept": "text/event-stream, application/json" if payload.get("stream") else "application/json"})
     req.add_unredirected_header(header, ("Bearer " if header == "Authorization" else "") + key)
@@ -1060,8 +1492,21 @@ def _api_request(protocol, model, payload, logger, cache_key=None, *, base_url: 
         req.add_unredirected_header("session_id", cache_key)
     if protocol == "anthropic-messages":
         req.add_header("anthropic-version", "2023-06-01")
+
+    def log(message):
+        logger(message.replace(key, "[redacted]") if _echoes_api_key(message, key) else message)
+
     def exchange():
-        result = _exchange(req, protocol, model, logger)
+        if (protocol == "openai-responses" and payload.get("stream") and DEFAULT_RESPONSES_TRANSPORT == "websocket"
+                and not NON_WS_MODELS.search(model) and _open_api_request is _DEFAULT_OPEN_API_REQUEST
+                and urllib.request.urlopen is _DEFAULT_URLOPEN):
+            result = _try_responses_websocket(url, model, payload, key, cache_key, log)
+            if result is not None:
+                return result
+        _check_cancelled()
+        # Serialize the full HTTP body only when needed; a WS delta leaves the original payload untouched.
+        req.data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        result = _exchange(req, protocol, model, log)
         if _echoes_api_key(result, key):
             raise RuntimeError("Upstream echoed the request credential; response discarded.")
         return result
@@ -1148,6 +1593,8 @@ def _exchange(req, protocol, model, logger):
                 raise RuntimeError(error) from None
         except TRANSIENT_TRANSPORT_ERRORS as exc:
             error = f"{protocol} request failed: {type(exc).__name__}"
+        except _ContextLengthError:
+            raise  # Let the turn compact instead of retrying this payload.
         except (OSError, ValueError, RuntimeError) as exc:
             raise RuntimeError(f"{protocol} request failed: {type(exc).__name__}") from None
         if attempt == len(API_RETRY_DELAYS):
@@ -1192,14 +1639,7 @@ def _parse_responses_sse(resp) -> dict[str, Any]:
             obj = json.loads(raw)
         except json.JSONDecodeError:
             return
-        if not isinstance(obj, dict):
-            return
-        event = obj.get("type") or event
-        if event in ("response.failed", "error"):
-            raise RuntimeError("Responses API stream error")
-        if event in ("response.completed", "response.incomplete") and isinstance(obj.get("response"), dict):
-            terminal_response = obj["response"]
-            terminal_response.setdefault("status", event.split(".")[1])
+        terminal_response = _responses_stream_event(obj, event)
 
     size = 0
     for raw_line in resp:
@@ -2518,15 +2958,9 @@ def run_astra_agent_turn(
                 compactions_before_tools = compactions_this_turn
                 output_items = resp.get("output") or []
                 for item in output_items:
-                    if item.get("type") == "reasoning" and item.get("encrypted_content"):
-                        session.input_history.append(
-                            {
-                                "type": "reasoning",
-                                "summary": item.get("summary") or [],
-                                "encrypted_content": item["encrypted_content"],
-                            }
-                        )
-                msg_text = _extract_output_text(output_items) or resp.get("output_text", "")
+                    if reasoning := _replay_reasoning(item):
+                        session.input_history.append(reasoning)
+                msg_text = _replay_text(resp)
                 if msg_text:
                     session.input_history.append({"role": "assistant", "content": msg_text})
                 _check_cancelled()
@@ -2542,19 +2976,13 @@ def run_astra_agent_turn(
                 round_tools = []
                 writes_before = executor.file_writes
                 for fc in function_calls:
-                    call_id = fc.get("call_id") or f"call_{uuid.uuid4().hex[:12]}"
-                    fn_name = fc.get("name", "")
-                    fn_args = fc.get("arguments", "{}")
-                    # Store clean stateless function_call + function_call_output
-                    session.input_history.append(
-                        {
-                            "type": "function_call",
-                            "call_id": call_id,
-                            "name": fn_name,
-                            "arguments": fn_args,
-                            **{k: fc[k] for k in ("thoughtSignature", "gemini_call_id") if session.protocol == "gemini-native" and k in fc},
-                        }
-                    )
+                    replay_call = _replay_call(fc)
+                    call_id = replay_call["call_id"] or f"call_{uuid.uuid4().hex[:12]}"
+                    replay_call["call_id"] = call_id
+                    fn_name, fn_args = replay_call["name"], replay_call["arguments"]
+                    if session.protocol == "gemini-native":
+                        replay_call.update({k: fc[k] for k in ("thoughtSignature", "gemini_call_id") if k in fc})
+                    session.input_history.append(replay_call)
                     nfiles, ncommands = len(executor.files_changed), len(executor.commands_run)
                     if cancel_event is not None and cancel_event.is_set():
                         tool_output = dump({"error": "Request cancelled; tool was not executed."})

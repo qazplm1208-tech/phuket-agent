@@ -1056,6 +1056,8 @@ class HarnessTests(unittest.TestCase):
                     if effective:
                         root["model_reasoning_effort"] = effective
                     provider = {"name": "Phuket Harness", "base_url": base, "env_key": "OPENAI_API_KEY", "wire_api": wire}
+                    if wire == "responses":
+                        provider["supports_websockets"] = True
                     if sys.version_info >= (3, 11):
                         import tomllib
                         self.assertEqual(tomllib.loads(raw), {**root, "model_providers": {"phuket_harness": provider}})
@@ -1076,6 +1078,20 @@ class HarnessTests(unittest.TestCase):
                 self.assertEqual(result["final_response"].strip(), hashlib.sha256(task.encode()).hexdigest())
                 self.assertFalse(homes[-1].exists())
                 self.assertEqual(user_config.read_bytes(), original)
+
+    def test_codex_omits_websockets_for_incompatible_group_name_or_selected_model(self):
+        for group, name, model in (("DeepSeek-1017", "Relay", "gpt-x"), ("Relay", "GROK", "gpt-x"),
+                                   ("Relay", "Compatible", "deepseek-v4.1-flash")):
+            with self.subTest(group=group, name=name, model=model):
+                p = {**profile(), "group_name": group, "name": name}
+                self.configure([agent(FRONT, harness_type="codex", profile_id="review", model=model)], profiles=[p])
+                turn = h._prepare(h.HarnessPeerBus(), FRONT, "Inspect the contract.")
+                env = {}
+                with patch.object(h, "_executable", return_value=[sys.executable]), \
+                        h._cli_invocation(turn, turn.bus.profiles["review"], "inspect", env):
+                    raw = (Path(env["CODEX_HOME"]) / "config.toml").read_text(encoding="utf-8")
+                    self.assertIn('wire_api = "responses"', raw)
+                    self.assertNotIn("supports_websockets", raw)
 
     def test_codex_refuses_credential_url_and_cleans_home_on_timeout(self):
         preset = agent(FRONT, harness_type="codex", profile_id="review", allow_peer_messaging=False)

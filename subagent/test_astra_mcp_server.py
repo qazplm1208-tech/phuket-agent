@@ -1,3 +1,6 @@
+import base64
+import concurrent.futures
+import hashlib
 import io
 import json
 import os
@@ -5,10 +8,13 @@ import runpy
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import uuid
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 import astra_mcp_server as astra
@@ -2011,6 +2017,574 @@ class SessionCacheTests(unittest.TestCase):
         wait.assert_called_once_with(timeout=120)
         schema = next(t for t in astra.MCP_TOOLS if t["name"] == "astra_wait_worker")["inputSchema"]
         self.assertEqual(schema["properties"]["timeout_seconds"]["default"], 120)
+
+
+class _ResponsesFixture(BaseHTTPRequestHandler):
+    """A loopback origin serving both wires; scripts operate on actual masked client frames."""
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, *args):
+        pass
+
+    def do_CONNECT(self):
+        self.server.tunnels.append((self.path, self.headers))
+        self.send_response_only(200)
+        self.end_headers()  # Next request on this socket goes to the fixture origin.
+
+    def do_GET(self):
+        self.connection.settimeout(4)
+        self.close_connection = True
+        self.server.upgrades.append((self.path, self.headers))
+        self.number = len(self.server.upgrades)
+        self.send_response_only(self.server.status, self.headers['Authorization'] if self.server.status != 101 else None)
+        if self.server.status == 101:
+            nonce = self.headers['Sec-WebSocket-Key']
+            assert len(base64.b64decode(nonce, validate=True)) == 16
+            accept = base64.b64encode(hashlib.sha1((nonce + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+            self.send_header('Sec-WebSocket-Accept', self.server.bad_accept or accept)
+            self.send_header('Connection', 'keep-alive, Upgrade')
+            self.send_header('Upgrade', 'websocket')
+        self.end_headers()
+        if self.server.status == 101 and not self.server.bad_accept:
+            self.server.script(self)
+
+    def do_POST(self):
+        self.close_connection = True
+        self.server.posts.append((self.path, self.headers, json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
+        data = b'event: response.completed\ndata: {"response":{"output_text":"from SSE"}}\n\n'
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def client_frame(self):
+        first, second = self.rfile.read(2)
+        assert first & 0xf0 == 0x80 and second & 0x80, 'client must send masked FIN frames'
+        n = second & 127
+        if n in (126, 127):
+            n = int.from_bytes(self.rfile.read(2 if n == 126 else 8), 'big')
+        assert n < 2_000_000, 'unexpected test frame size'
+        mask, data = self.rfile.read(4), self.rfile.read(n)
+        assert len(data) == n
+        return first & 15, bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+
+    def create(self):
+        opcode, data = self.client_frame()
+        assert opcode == 1
+        request = json.loads(data.decode())
+        self.server.creates.append(request)
+        return request
+
+    def frame(self, opcode, data, fin=True):
+        n = len(data)
+        length = bytes([n]) if n < 126 else b'\x7e' + n.to_bytes(2, 'big') if n < 65536 else b'\x7f' + n.to_bytes(8, 'big')
+        self.wfile.write(bytes([opcode | (128 if fin else 0)]) + length + data)
+
+    def event(self, event):
+        self.frame(1, json.dumps(event, ensure_ascii=False).encode())
+
+    def complete(self, rid, **fields):
+        self.event({'type': 'response.completed', 'response': {'id': rid, **fields}})
+
+
+@contextmanager
+def _ws_gateway(script=None, *, status=101, bad_accept=None):
+    class Server(ThreadingHTTPServer):
+        def handle_error(self, *args):
+            self.errors.append(sys.exc_info()[1])
+
+    with Server(('127.0.0.1', 0), _ResponsesFixture) as gateway:
+        gateway.base = f'http://127.0.0.1:{gateway.server_port}/relay'
+        gateway.upgrades, gateway.creates, gateway.posts, gateway.tunnels, gateway.errors = [], [], [], [], []
+        gateway.script, gateway.status, gateway.bad_accept = script, status, bad_accept
+        thread = threading.Thread(target=gateway.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+        thread.start()
+        try:
+            yield gateway
+        finally:
+            gateway.shutdown()
+            thread.join(5)
+        if gateway.errors:
+            raise gateway.errors[0]
+
+
+class ResponsesWebSocketTests(unittest.TestCase):
+    def setUp(self):
+        self.credential = 'offline-fixture-' + uuid.uuid4().hex
+        self.logs = []
+        for p in (patch.object(astra, '_WS_POOL', {}), patch.object(astra, '_WS_UNSUPPORTED', set()),
+                  patch.object(astra, 'DEFAULT_RESPONSES_TRANSPORT', 'websocket'), patch.object(astra, 'HTTP_TIMEOUT_SECONDS', 4),
+                  patch.dict(os.environ, no_proxy='*'), patch.object(astra.urllib.request, '_opener', None)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self.close_idle)
+
+    def close_idle(self):
+        for _, conn in astra._WS_POOL.values():
+            conn.close()
+        astra._WS_POOL.clear()
+
+    def send(self, gw, history=None, **changes):
+        opts = dict(model='gpt-test', protocol='openai-responses', base_url=gw.base, logger=self.logs.append)
+        opts['api_key'] = self.credential
+        return astra.call_subagent_api(history or [], **{**opts, **changes})
+
+    def test_upgrade_create_usage_tools_fragmented_utf8_and_ping_pong(self):
+        tools = astra.build_openai_tools('readonly')
+        response = {'id': 'r1', 'output': [astra.message('波'), astra.call_item('list_dir', {}, 'call-1')],
+                    'usage': astra.usage(25, 4, 12)}
+        def script(peer):
+            peer.create()
+            peer.event({'type': 'response.created', 'response': {'id': 'r1'}})
+            peer.event({'type': 'response.output_text.delta', 'delta': 'a' * 66000})
+            raw = json.dumps({'type': 'response.completed', 'response': response}, ensure_ascii=False).encode()
+            cut = raw.index('波'.encode()) + 1
+            peer.frame(1, raw[:cut], fin=False)
+            peer.frame(9, b'keepalive')
+            self.assertEqual(peer.client_frame(), (10, b'keepalive'))
+            peer.frame(10, b'unsolicited pong')
+            peer.frame(0, raw[cut:])
+
+        with _ws_gateway(script) as gw, patch.dict(os.environ, http_proxy='http://127.0.0.1:1', no_proxy=''):
+            history = [astra.message('x' * 66000, 'user')]
+            got = self.send(gw, history, instructions='policy', tools=tools, reasoning_effort='high', prompt_cache_key='sticky')
+            self.assertEqual(got, {**response, 'status': 'completed'})
+            (path, headers), = gw.upgrades
+            self.assertEqual(path, '/relay/v1/responses')
+            self.assertEqual(headers['Host'], f'127.0.0.1:{gw.server_port}')
+            self.assertEqual((headers['Connection'], headers['Upgrade'], headers['Sec-WebSocket-Version']), ('Upgrade', 'websocket', '13'))
+            self.assertEqual(headers['OpenAI-Beta'], 'responses_websockets=2026-02-06')
+            self.assertEqual(headers['Authorization'], ' '.join(('Bearer', self.credential)))
+            self.assertEqual(headers['User-Agent'], f'{astra.SERVER_NAME}/{astra.SERVER_VERSION}')
+            self.assertEqual(headers['session_id'], 'sticky')
+            self.assertEqual(gw.creates, [{'type': 'response.create', 'model': 'gpt-test', 'store': False,
+                            'input': [{'role': 'developer', 'content': 'policy'}, *history], 'tools': tools,
+                            'prompt_cache_key': 'sticky', 'reasoning': {'effort': 'high'}, 'include': ['reasoning.encrypted_content']}])
+            self.assertFalse(gw.posts)
+        self.assertIn('transport=websocket', self.logs[-1])
+        self.assertNotIn(self.credential, str(self.logs))
+        self.assertNotIn(self.credential, repr(astra._WS_POOL))
+
+    def test_same_socket_delta_or_full_after_rewrite_compaction_or_option_changes(self):
+        def script(peer):
+            for i in range(1, 8):
+                peer.create()
+                peer.complete(f'r{i}', output_text=f'text-{i}')
+
+        with _ws_gateway(script) as gw:
+            history = [{'role': 'developer', 'content': 'original'}, {'role': 'user', 'content': 'first'}]
+            opts = {'prompt_cache_key': 'sess', 'reasoning_effort': 'none', 'tools': [{'type': 'function', 'name': 'f'}]}
+            self.assertEqual(self.send(gw, history, **opts)['status'], 'completed')
+            delta = [{'role': 'user', 'content': 'follow up'}]
+            history.extend([{'role': 'assistant', 'content': 'text-1'}, *delta])
+            self.send(gw, history, **opts)
+            self.assertEqual((gw.creates[-1]['previous_response_id'], gw.creates[-1]['input']), ('r1', delta))
+            history[0]['content'] = 'rewritten'  # Must not also mutate the snapshot.
+            history.extend([{'role': 'assistant', 'content': 'text-2'}, {'role': 'user', 'content': 'next'}])
+            for change in ('developer rewrite', 'compaction', 'tools', 'reasoning', 'same length'):
+                if change == 'compaction':
+                    history[:] = [{'role': 'developer', 'content': 'summary'}]
+                elif change == 'tools':
+                    opts['tools'] = []
+                    history.append(astra.message('inspect', 'user'))
+                elif change == 'reasoning':
+                    opts['reasoning_effort'] = 'low'
+                    history.append(astra.message('check', 'user'))
+                self.send(gw, history, **opts)
+                self.assertNotIn('previous_response_id', gw.creates[-1], change)
+                self.assertEqual(gw.creates[-1]['input'], history, change)
+            self.assertEqual(len(gw.upgrades), 1)
+            self.assertFalse(gw.posts)
+
+    def test_real_agent_parallel_tool_results_then_user_only_on_same_socket(self):
+        reasoning = {'id': 'rs-1', 'type': 'reasoning', 'summary': [], 'encrypted_content': 'sealed-1'}
+        def script(peer):
+            peer.create()
+            peer.complete('r1', output=[reasoning, astra.message('Checking'), astra.message('both files.'),
+                *[dict(astra.call_item('read_file', {'path': name}, 'call-' + name), id='fc-' + name, status='completed')
+                  for name in ('one', 'two')]])
+            peer.create()
+            peer.complete('r2', output=[dict(reasoning, id='rs-2', encrypted_content='sealed-2'), astra.message('Both read.')])
+            peer.create()
+            peer.complete('r3', output=[astra.message('Two files.')])
+
+        with _ws_gateway(script) as gw, tempfile.TemporaryDirectory() as tmp, patch.object(astra, 'SESSIONS', {}), \
+                patch.dict(os.environ, PLUGIN_DATA=str(Path(tmp) / 'data')):
+            for name in ('one', 'two'):
+                (Path(tmp) / name).write_text('contents of ' + name, encoding='utf-8')
+            profile = astra.SubagentProfile('default', 'test', '', 'openai-responses', gw.base, 'gpt-test', ('gpt-test',), 'low', 30000, '')
+            opts = dict(cwd=tmp, mode='readonly', session_id='ws-native-tool-loop', max_steps=2, _profiles={'default': profile})
+            opts['api_key'] = self.credential
+            result = astra.run_astra_agent_turn(task='Read both files.', **opts)
+            self.assertEqual((result['steps_used'], result['final_response']), (2, 'Both read.'))
+            history = astra._load_session(result['session_id']).input_history
+            self.assertEqual([i.get('type') or i['role'] for i in history], ['developer', 'user', 'reasoning', 'assistant',
+                             'function_call', 'function_call_output', 'function_call', 'function_call_output', 'reasoning', 'assistant'])
+            self.assertEqual(history[3]['content'], 'Checking\nboth files.')
+            outputs = [i for i in history if i.get('type') == 'function_call_output']
+            for item, name in zip(outputs, ('one', 'two')):
+                self.assertEqual(item['call_id'], 'call-' + name)
+                self.assertIn('contents of ' + name, item['output'])
+            follow_up = 'How many files?'
+            continued = astra.run_astra_agent_turn(task=follow_up, **opts)
+            self.assertEqual((continued['steps_used'], continued['final_response']), (1, 'Two files.'))
+            self.assertEqual(len(gw.upgrades), 1)
+            self.assertFalse(gw.posts)
+            self.assertEqual([r.get('previous_response_id') for r in gw.creates], [None, 'r1', 'r2'])
+            self.assertEqual(gw.creates[1]['input'], outputs)
+            self.assertEqual(gw.creates[2]['input'], [{'role': 'user', 'content': follow_up}])
+
+    def test_direct_raw_outputs_and_exact_one_to_one_removal(self):
+        reason = {'id': 'rs', 'type': 'reasoning', 'encrypted_content': 'encrypted', 'summary': []}
+        msg = {'id': 'msg', **astra.message('Same content')}
+        call = {'id': 'fc', **astra.call_item('read_file', {'path': 'one'}, 'cid')}
+        server_tool = {'type': 'web_search_call', 'id': 'ws-1', 'status': 'completed'}
+        def script(peer):
+            peer.create()
+            peer.complete('r1', output=[reason, msg, call, server_tool])
+            peer.create()
+            peer.complete('r2', output=[msg])
+            peer.create()
+            peer.complete('r3')
+        with _ws_gateway(script) as gw:
+            history = [astra.message('inspect', 'user')]
+            result = self.send(gw, history)
+            history.extend(result['output'])  # Include all raw IDs, metadata and a non-Astra tool item verbatim.
+            fco = {'type': 'function_call_output', 'call_id': 'cid', 'output': 'ok'}
+            # These equal the *alternative* stateless representations of already-consumed raw items.
+            same_reason = {k: v for k, v in reason.items() if k != 'id'}
+            same_msg = {'role': 'assistant', 'content': 'Same content'}
+            new = [fco, same_reason, same_msg, {'role': 'developer', 'content': 'scope changed'}, {'role': 'user', 'content': 'next'}, msg]
+            history.extend(new)
+            self.send(gw, history)
+            self.assertEqual((gw.creates[1]['previous_response_id'], gw.creates[1]['input']), ('r1', new))
+            # Direct clients may also omit the entire previous output from their history.
+            next_user = astra.message('continue', 'user')
+            history.append(next_user)
+            self.send(gw, history)
+            self.assertEqual((gw.creates[2]['previous_response_id'], gw.creates[2]['input']), ('r2', [next_user]))
+            self.assertEqual(len(gw.upgrades), 1)
+
+    def test_only_echoes_or_edited_call_id_replay_full_history(self):
+        call = astra.call_item('read_file', {'path': 'one'}, 'cid')
+        def script(peer):
+            peer.create()
+            peer.complete('r1', output_text='Only output')
+            peer.create()
+            peer.complete('r2', output=[call])
+            peer.create()
+            peer.complete('r3')
+        with _ws_gateway(script) as gw:
+            history = [astra.message('inspect', 'user')]
+            self.send(gw, history)
+            history.append({'role': 'assistant', 'content': 'Only output'})
+            self.send(gw, history)  # No genuinely new input: never submit an empty continuation.
+            self.assertEqual(gw.creates[1]['input'], history)
+            history.extend([{**call, 'arguments': '{"path":"changed"}'}, {'type': 'function_call_output', 'call_id': 'cid', 'output': 'ok'}])
+            self.send(gw, history)
+            self.assertEqual(gw.creates[2]['input'], history)
+            self.assertTrue(all('previous_response_id' not in r for r in gw.creates))
+
+    def test_incomplete_parent_is_cleared_even_after_successful_chain(self):
+        def script(peer):
+            peer.create()
+            peer.complete('r1', output_text='good')
+            peer.create()
+            peer.event({'type': 'response.incomplete', 'response': {'id': 'partial', 'output_text': 'partial'}})
+            peer.create()
+            peer.complete('r3')
+        with _ws_gateway(script) as gw:
+            history = [astra.message('first', 'user')]
+            self.send(gw, history)
+            history.extend([{'role': 'assistant', 'content': 'good'}, astra.message('second', 'user')])
+            self.assertEqual(self.send(gw, history)['status'], 'incomplete')
+            history.extend([{'role': 'assistant', 'content': 'partial'}, astra.message('continue', 'user')])
+            self.send(gw, history)
+            self.assertEqual([r.get('previous_response_id') for r in gw.creates], [None, 'r1', None])
+            self.assertEqual(gw.creates[2]['input'], history)
+            self.assertEqual(len(gw.upgrades), 1)
+
+    def test_explicit_unknown_parent_recovers_once_only_before_delivery(self):
+        first = [{'role': 'user', 'content': 'one'}]
+        last = {'role': 'user', 'content': 'two'}
+        full = [*first, {'role': 'assistant', 'content': 'previous answer'}, last]
+        for case in ('recover from error', 'recover from failed', 'already delivered', 'twice rejected'):
+            rejection = {'type': 'error', 'error': {'code': 'previous_response_not_found'}}
+            if case == 'recover from failed':
+                rejection = {'type': 'response.failed', 'response': {'error': rejection['error']}}
+            def script(peer):
+                if peer.number == 1:
+                    peer.create()
+                    peer.complete('r1', output_text='previous answer')
+                    peer.create()
+                    if case == 'already delivered':
+                        peer.event({'type': 'response.created'})
+                    peer.event(rejection)
+                else:
+                    peer.create()
+                    if case == 'twice rejected':
+                        peer.event(rejection)
+                    else:
+                        peer.complete('fresh')
+            with self.subTest(case=case), _ws_gateway(script) as gw:
+                self.send(gw, first, prompt_cache_key=case)
+                if case.startswith('recover'):
+                    self.assertEqual(self.send(gw, full, prompt_cache_key=case)['id'], 'fresh')
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'stream error'):
+                        self.send(gw, full, prompt_cache_key=case)
+                self.assertEqual(gw.creates[1]['previous_response_id'], 'r1')
+                self.assertEqual(gw.creates[1]['input'], [last])
+                if case == 'already delivered':
+                    self.assertEqual((len(gw.upgrades), len(gw.creates)), (1, 2))
+                else:
+                    self.assertEqual((len(gw.upgrades), len(gw.creates)), (2, 3))
+                    self.assertNotIn('previous_response_id', gw.creates[-1])
+                    self.assertEqual(gw.creates[-1]['input'], full)
+                self.assertFalse(gw.posts or astra._WS_UNSUPPORTED)
+
+    def test_rejected_upgrade_and_zero_event_close_cache_http_fallback(self):
+        history = [astra.message('first', 'user')]
+        for case in ('404', '426', 'close', 'abort'):
+            def script(peer):
+                peer.create()
+                if case == 'close':
+                    peer.frame(8, b'\x03\xe8' + self.credential.encode())
+                    self.assertEqual(peer.client_frame(), (8, b'\x03\xe8'))
+            with self.subTest(case=case), _ws_gateway(script, status=int(case) if case.isdigit() else 101) as gw:
+                model = 'gpt-' + case
+                for turn in (history, history + [astra.message('second', 'user')]):
+                    self.assertEqual(self.send(gw, turn, model=model, prompt_cache_key='sticky')['output_text'], 'from SSE')
+                    path, headers, payload = gw.posts[-1]
+                    self.assertEqual((path, headers['session_id']), ('/relay/v1/responses', 'sticky'))
+                    self.assertEqual(headers['Authorization'], ' '.join(('Bearer', self.credential)))
+                    self.assertTrue(payload['stream'])
+                    self.assertEqual(payload['input'], turn)
+                    self.assertNotIn('previous_response_id', payload)
+                    self.assertNotIn('type', payload)
+                self.assertEqual((len(gw.upgrades), len(gw.posts)), (1, 2))
+                self.assertIn((gw.base.replace('http:', 'ws:') + '/v1/responses', model), astra._WS_UNSUPPORTED)
+        self.assertNotIn(self.credential, str(self.logs))
+
+    def test_retry_proven_socket_once_from_full_history_then_sse_if_needed(self):
+        first = [astra.message('one', 'user')]
+        second = first + [astra.message('two', 'user')]
+        for reconnect in (True, False):
+            def script(peer):
+                peer.create()
+                if peer.number == 1:
+                    peer.complete('on-old-socket')
+                    peer.create()  # Drop the reused socket before sending any event for turn 2.
+                elif reconnect:
+                    peer.complete('fresh')
+            with self.subTest(reconnect=reconnect), _ws_gateway(script) as gw:
+                opts = {'prompt_cache_key': str(reconnect)}
+                self.send(gw, first, **opts)
+                result = self.send(gw, second, **opts)
+                self.assertEqual(len(gw.upgrades), 2)
+                self.assertEqual([r['input'] for r in gw.creates], [first, second[1:], second])
+                self.assertEqual([r.get('previous_response_id') for r in gw.creates], [None, 'on-old-socket', None])
+                self.assertFalse(astra._WS_UNSUPPORTED)  # Discard stale connections, not a previously working endpoint.
+                if reconnect:
+                    self.assertEqual(result['id'], 'fresh')
+                    self.assertFalse(gw.posts)
+                else:
+                    self.assertEqual(result['output_text'], 'from SSE')
+                    self.assertEqual(gw.posts[0][2]['input'], second)
+
+    def test_history_changed_while_waiting_does_not_change_the_wire_snapshot(self):
+        history = [{'role': 'developer', 'content': 'original'}]
+        def script(peer):
+            peer.create()
+            history[0]['content'] = 'new policy'  # The first request is already on the wire.
+            peer.complete('old-policy')
+            peer.create()
+            peer.complete('new-policy')
+        with _ws_gateway(script) as gw:
+            self.send(gw, history)
+            history.append(astra.message('continue', 'user'))
+            self.send(gw, history)
+            self.assertEqual([r.get('previous_response_id') for r in gw.creates], [None, None])
+            self.assertEqual(gw.creates[-1]['input'], history)
+
+    def test_http_transport_hooks_and_invalid_session_header_never_dial(self):
+        with _ws_gateway() as gw, patch.object(astra.socket, 'create_connection', side_effect=AssertionError('unexpected dial')) as dial:
+            for target, name in ((astra, '_open_api_request'), (astra.urllib.request, 'urlopen')):
+                with patch.object(target, name, return_value=Response({'output_text': 'hook'})) as http:
+                    self.assertEqual(self.send(gw)['output_text'], 'hook')
+                    http.assert_called_once()
+            with patch.object(astra, '_api_request', return_value={'output_text': 'embedder'}):
+                self.assertEqual(self.send(gw)['output_text'], 'embedder')
+            with self.assertRaisesRegex(ValueError, 'Invalid session_id header'):
+                self.send(gw, prompt_cache_key='bad\r\nInjected: 1')
+            dial.assert_not_called()
+            self.assertFalse(gw.posts or gw.upgrades or astra._WS_UNSUPPORTED)
+
+    def test_partial_response_is_never_replayed_or_committed(self):
+        def script(peer):
+            peer.create()
+            peer.event({'type': 'response.created'})
+            peer.event({'type': 'response.output_item.done', 'item': astra.call_item('list_dir', {}, 'partial')})
+        with _ws_gateway(script) as gw:
+            with self.assertRaisesRegex(RuntimeError, 'before a terminal event'):
+                self.send(gw)
+            self.assertEqual((len(gw.creates), gw.posts), (1, []))
+            self.assertFalse(astra._WS_POOL or astra._WS_UNSUPPORTED)
+
+    def test_ws_context_length_and_other_errors_never_echo_credentials_or_retry(self):
+        for event, exc, message in (
+            ({'type': 'error', 'code': 'context_length_exceeded', 'message': self.credential}, astra._ContextLengthError, 'context length'),
+            ({'type': 'response.failed', 'response': {'error': {'message': 'Too many input tokens: ' + self.credential}}},
+             astra._ContextLengthError, 'context length'),
+            ({'type': 'error', 'error': {'code': self.credential}}, RuntimeError, 'stream error'),
+            ({'type': 'response.failed', 'response': {'error': self.credential}}, RuntimeError, 'stream error'),
+            ({'type': 'response.completed', 'response': {'output_text': self.credential}}, RuntimeError, 'response discarded'),
+        ):
+            def script(peer):
+                peer.create()
+                peer.event(event)
+            with self.subTest(event=event['type'], message=message), _ws_gateway(script) as gw:
+                with self.assertRaisesRegex(exc, message) as caught:
+                    self.send(gw)
+                self.assertNotIn(self.credential, str(caught.exception) + str(self.logs))
+                self.assertEqual((len(gw.creates), gw.posts), (1, []))
+                self.assertFalse(astra._WS_POOL or astra._WS_UNSUPPORTED)
+
+    def test_cancellation_interrupts_blocked_partial_frame_and_closes_the_socket(self):
+        started, closed, cancel = threading.Event(), threading.Event(), threading.Event()
+        def script(peer):
+            peer.create()
+            peer.wfile.write(b'\x81')  # Half a frame header; no EOF to wake the reader.
+            started.set()
+            if peer.rfile.read(1) == b'':
+                closed.set()
+        def run(gw):
+            with astra._cancel_scope(cancel):
+                self.send(gw)
+        with _ws_gateway(script) as gw, concurrent.futures.ThreadPoolExecutor() as pool:
+            future = pool.submit(run, gw)
+            self.assertTrue(started.wait(2))
+            cancel.set()
+            with self.assertRaises(astra._TurnCancelled):
+                future.result(timeout=2)
+            self.assertTrue(closed.wait(2), 'cancellation must also stop the transport thread')
+            self.assertFalse(gw.posts or astra._WS_UNSUPPORTED or astra._WS_POOL)
+
+    def test_connect_proxy_then_tls_then_origin_and_no_proxy_bypass(self):
+        def script(peer):
+            peer.create()
+            peer.complete('via-tunnel')
+        with _ws_gateway(script) as gw:
+            proxy = f'http://login:p%40ss@127.0.0.1:{gw.server_port}'
+            with patch.dict(os.environ, https_proxy=proxy, http_proxy='http://127.0.0.1:1', no_proxy='.skip.invalid'), \
+                    patch.object(astra.ssl, 'create_default_context') as tls:
+                # Inspect the actual CONNECT tunnel, but stand in for TLS rather than shipping a CA/private key.
+                def wrap(sock, *, server_hostname, do_handshake_on_connect):
+                    self.assertFalse(do_handshake_on_connect)
+                    self.assertEqual(server_hostname, 'origin.invalid')
+                    (target, headers), = gw.tunnels
+                    self.assertEqual((target, headers['Host']), ('origin.invalid:9443',) * 2)
+                    self.assertEqual(headers['Proxy-Authorization'], 'Basic ' + base64.b64encode(b'login:p@ss').decode())
+                    self.assertIsNone(headers['Authorization'])
+                    self.assertIsNone(headers['session_id'])
+                    return Mock(wraps=sock, do_handshake=Mock(side_effect=[TimeoutError(), None]))
+                tls.return_value.wrap_socket.side_effect = wrap
+                result = self.send(gw, base_url='https://origin.invalid:9443/v1/responses', reasoning_effort='none')
+                self.assertEqual(result['id'], 'via-tunnel')
+                tls.assert_called_once_with()
+                (path, headers), = gw.upgrades
+                self.assertEqual((path, headers['Host']), ('/v1/responses', 'origin.invalid:9443'))
+                self.assertIsNone(headers['Proxy-Authorization'])
+                self.assertIsNone(headers['session_id'])
+                for host in ('foo.skip.invalid', 'skip.invalid:443', 'localhost', '127.1.2.3', '[::1]'):
+                    self.assertIsNone(astra._ws_proxy(astra.urlsplit('wss://' + host)))
+                self.assertEqual(astra._ws_proxy(astra.urlsplit('ws://origin.invalid')).port, 1)
+                self.assertFalse(gw.posts)
+
+    def test_bad_accept_transient_5xx_and_typed_sanitized_handshake_errors(self):
+        for status, bad in ((101, self.credential), (503, None)):
+            with self.subTest(status=status), _ws_gateway(status=status, bad_accept=bad) as gw:
+                ws_url = gw.base.replace('http:', 'ws:') + '/v1/responses'
+                with self.assertRaises(astra._WsHandshakeError) as caught:
+                    astra._ResponsesWebSocketConn.open(ws_url, self.credential, None)
+                self.assertEqual(caught.exception.status, status)
+                self.assertNotIn(self.credential, str(caught.exception))
+                self.assertEqual(self.send(gw)['output_text'], 'from SSE')
+                self.assertFalse(astra._WS_UNSUPPORTED or astra._WS_POOL)
+                self.assertNotIn(self.credential, str(self.logs))
+
+    def test_frame_validation_and_cumulative_size_limit(self):
+        # Includes an oversized declared payload with *no* body: do not wait/allocate for it.
+        cases = [(b'\x81\x7f' + (1 << 32).to_bytes(8, 'big'), 'too large'),
+                 (b'\x01\x04part\x80\x7e\x01\x00', 'too large'),
+                 (b'\x89\x7e', 'Invalid'), (b'\x81\x80', 'Invalid'), (b'\x80\x00', 'continuation')]
+        for raw, error in cases:
+            def script(peer):
+                peer.create()
+                peer.wfile.write(raw)
+            with self.subTest(raw=raw), _ws_gateway(script) as gw, patch.object(astra, 'MAX_RESPONSE_BYTES', 258):
+                with self.assertRaisesRegex(RuntimeError, error):
+                    self.send(gw)
+                self.assertFalse(gw.posts or astra._WS_POOL or astra._WS_UNSUPPORTED)
+
+    def test_pool_isolates_callers_bounds_idle_entries_and_expires_ids(self):
+        def script(peer):
+            req = peer.create()
+            self.assertNotIn('previous_response_id', req)
+            peer.complete('only-on-this-socket')
+        with _ws_gateway(script) as gw, patch.object(astra, '_WS_POOL_MAX', 2):
+            ws_url = gw.base.replace('http:', 'ws:') + '/v1/responses'
+            keys = []
+            for credential, model, cache in ((self.credential, 'a', 's'), ('rotated-local', 'a', 's'),
+                                              ('rotated-local', 'b', 's'), ('rotated-local', 'b', 't')):
+                opts = dict(model=model, prompt_cache_key=cache, reasoning_effort='none')
+                opts['api_key'] = credential
+                self.send(gw, **opts)
+                keys.append((ws_url, hashlib.sha256(credential.encode()).digest(), model, cache))
+                self.assertEqual(list(astra._WS_POOL), keys[-2:])
+                if len(keys) == 1:
+                    oldest = astra._WS_POOL[keys[0]][1].sock
+            self.assertEqual(oldest.fileno(), -1)
+            with patch.object(astra, '_WS_IDLE_TTL', 0):
+                self.send(gw, [astra.message('next', 'user')], **opts)
+            self.assertEqual(list(astra._WS_POOL), keys[-1:])
+            self.assertEqual(len(gw.upgrades), 5)
+        with _ws_gateway(status=405) as gw, patch.object(astra, '_WS_UNSUPPORTED_MAX', 2):
+            for model in ('a', 'b', 'c'):
+                self.send(gw, model=model)
+            self.assertEqual((len(gw.upgrades), len(astra._WS_UNSUPPORTED)), (3, 2))
+
+    def test_concurrent_same_key_turns_never_share_an_inflight_socket(self):
+        both = threading.Barrier(2)
+        def script(peer):
+            task = peer.create()['input'][0]['content']
+            both.wait(timeout=3)
+            peer.complete(task)
+        with _ws_gateway(script) as gw, concurrent.futures.ThreadPoolExecutor(2) as pool:
+            turns = [pool.submit(self.send, gw, [{'role': 'user', 'content': task}], prompt_cache_key='same') for task in ('a', 'b')]
+            self.assertEqual([f.result(timeout=4)['id'] for f in turns], ['a', 'b'])
+            self.assertEqual((len(gw.upgrades), len(astra._WS_POOL)), (2, 1))
+
+    def test_default_invalid_force_http_and_known_non_ws_models(self):
+        for env in (None, 'invalid'):
+            with patch.dict(os.environ):
+                if env is None:
+                    os.environ.pop('ASTRA_RESPONSES_TRANSPORT', None)
+                else:
+                    os.environ['ASTRA_RESPONSES_TRANSPORT'] = env
+                self.assertEqual(runpy.run_path(astra.__file__)['DEFAULT_RESPONSES_TRANSPORT'], 'websocket')
+        with _ws_gateway() as gw:
+            with patch.dict(os.environ, ASTRA_RESPONSES_TRANSPORT=' HTTP '):
+                isolated = runpy.run_path(astra.__file__)
+                self.assertEqual(isolated['DEFAULT_RESPONSES_TRANSPORT'], 'http')
+                opts = {'base_url': gw.base, 'model': 'gpt-test'}
+                opts['api_key'] = self.credential
+                self.assertEqual(isolated['call_astra_responses_api']([], **opts)['output_text'], 'from SSE')
+            for name in ('deepseek-v4.1-flash', 'Kimi-K2', 'GLM', 'Zhipu', 'moonshot-v1', 'qwen-3', 'MiniMax', 'GROK'):
+                self.assertEqual(self.send(gw, model=name)['output_text'], 'from SSE')
+            self.assertFalse(gw.upgrades or astra._WS_UNSUPPORTED)
+            self.assertEqual(len(gw.posts), 9)
 
 
 if __name__ == '__main__':

@@ -2036,7 +2036,7 @@ def _dsh_endpoint(profile, model):
     if profile.protocol not in ("openai-chat", "openai-responses"):
         raise ValueError("Unsupported dsh provider protocol.")
     names = f"{profile.group_name} {profile.name} {model}"
-    chat = profile.protocol == "openai-chat" or re.search(r"deepseek|kimi|glm|zhipu|moonshot|qwen|minimax|grok", names, re.I)
+    chat = profile.protocol == "openai-chat" or astra.NON_WS_MODELS.search(names)
     return ("openai-completions" if chat else "openai-responses"), _api_root(profile.base_url, r"/v1$") + "/v1"
 
 
@@ -2071,6 +2071,8 @@ def _cli_invocation(turn, profile, prompt, env):
                 config.write('\n[model_providers.phuket_harness]\nname = "Phuket Harness"\n'
                              f'base_url = {json.dumps(profile.base_url, ensure_ascii=False)}\n'
                              f'env_key = "OPENAI_API_KEY"\nwire_api = "{wire_api}"\n')
+                if wire_api == "responses" and not astra.NON_WS_MODELS.search(f"{profile.group_name} {profile.name} {a.model}"):
+                    config.write('supports_websockets = true\n')
             yield cmd + ["exec", "--skip-git-repo-check", "--sandbox", _codex_sandbox_mode(a), *a.extra_args, "-m", a.model, "-"], {"input": prompt}
         return
 
