@@ -1,8 +1,8 @@
 {
   "name": "phuket-agent",
-  "version": "1.0.4",
+  "version": "2.0.0",
   "productName": "Phuket Agent",
-  "description": "Standalone Subagent and Multi-Agent Orchestration desktop workbench",
+  "description": "Universal Multi-Agent Swarm Workbench for AI Coding Clients",
   "author": "Phuket Agent",
   "private": true,
   "type": "module",
@@ -56,8 +56,8 @@
     "publish": [{ "provider": "github", "owner": "qazplm1208-tech", "repo": "phuket-agent", "releaseType": "release" }],
     "directories": { "output": "release" },
     "files": [
-      "dist/**/*", "electron/**/*", "subagent/astra_mcp_server.py", "subagent/harness_mcp_server.py", "package.json",
-      "!dist/**/*.map", "!**/*.test.*", "!subagent/test_*.py", "!**/__pycache__/**",
+      "dist/**/*", "electron/**/*", "swarm/swarm_mcp_server.py", "swarm/swarm_engine.py", "package.json",
+      "!dist/**/*.map", "!**/*.test.*", "!swarm/test_*.py", "!**/__pycache__/**",
       "!.work/**", "!.npm-cache/**", "!dist/server/test/**", "!web/**", "!server/**", "!shared/**", "!scripts/**"
     ],
     "win": {

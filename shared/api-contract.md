@@ -1,18 +1,24 @@
-# Phuket Agent local API (v1)
+# Phuket Agent local API (v2)
 
-The management API listens on loopback. Errors use `{ "error": { "code": string, "message": string } }`. `GET /api/health` returns `ok`, `app`, `apiVersion`, and `version`. Settings updates merge only the fields supplied: `theme` (`system`, `light`, `dark`), `language` (`zh-CN`), `autoCheckUpdates`, `autoSilentUpdate`, and `seenTutorialVersion`. Both update preferences are booleans and default to `true`. `autoCheckUpdates` controls the startup and four-hour background checks. On Windows installer builds, `autoSilentUpdate` enables background download and verification, followed by silent installation on normal quit without relaunch. macOS and portable builds only detect releases and offer a download link. `PATCH` is retained for the scaffold renderer.
+The management API listens on loopback (`127.0.0.1:15730`). Errors use `{ "error": { "code": string, "message": string } }`. `GET /api/health` returns `ok`, `app`, `apiVersion: 2`, and `version`. Settings updates merge only the fields supplied: `theme` (`system`, `light`, `dark`), `language` (`zh-CN`), `autoCheckUpdates`, `autoSilentUpdate`, and `seenTutorialVersion`.
 
-## Connections and deployment
+## Phuket Swarm configuration & deployment
 
-`GET /api/switch/status` returns `{ installed, dbPath, groups, error? }`; `dbPath` is nullable. Group keys are masked, and unsupported protocols are flagged. No management route resolves raw credentials. The default Subagent endpoint is empty. For manual connections set `keySource: "manual"`, `baseUrl`, `apiKey`, `protocol`, `model`, optional `models` and `notes`. Protocols: `openai-responses`, `openai-chat`, `anthropic-messages`. A retained manual key cannot follow an origin change. To bind the default connection or a profile to local Switch, set `keySource: "phuket-switch"` and `switchProviderId`. Resolution is read-only and happens afresh for deployment and runtime tests. Losing the binding does not silently select another key.
+`GET /api/switch/status` reads local Phuket Switch provider metadata read-only and never exposes raw credentials. Supported protocols: `openai-responses`, `openai-chat`, `anthropic-messages`, `gemini-native`.
 
-`PUT /api/subagent` saves configuration to the Agent database without deploying, changing targets or writing any client or user-environment files. Context and execution settings can be saved before a default endpoint is configured.
+`GET /api/swarm` and `PUT /api/swarm` manage unified `profiles`, `defaultProfileId`, `defaultRuntime` (`native`, `codex`, `claude-code`, `deepseek-harness`), `defaultWorkspaceMode` (`inherit`, `share`, `branch`), `defaultMode` (`edit`, `readonly`), `allowedRuntimes`, `modelNotes`, `modelRuntimes`, `openaiWebSocket`, context compaction parameters, `writeRules`, `pythonPath`, and `customInstructions`. On first boot of v2.0, any existing v1.x `subagent` / `harness` documents are automatically migrated losslessly into `swarm`.
 
-Preview returns redacted before/after text. Apply and remove affect only selected MCP client entries, managed runtime files and marked rules. On-disk MCP/profile configs can contain credentials; private backups stay local. Only an explicit Subagent `testUpstream` requests the configured models endpoint. Usage merges cumulative Subagent and Harness snapshots (newest per session); worker metadata is not summed twice.
+`POST /api/swarm/preview-diff`, `POST /api/swarm/apply`, and `POST /api/swarm/remove` manage `phuket-swarm` across all 9 supported clients (`antigravity`, `claude-code`, `codex`, `gemini-cli`, `deepseek-harness`, `cursor`, `windsurf`, `opencode`, `cline`), writing secrets only into private `0600` `swarm.json` files and creating local backups before any write.
 
-## 多代理编排（预览版）
+`POST /api/swarm/cleanup-legacy` cleanly removes legacy `phuket-harness` and `gpt-astra-subagent` MCP entries, Antigravity plugin folders, legacy shared runtimes, and marked rule blocks across requested or all 9 clients with local backups, without deleting historical usage logs.
 
-`PUT /api/harness` saves configuration without deploying. `modelRuntimes` binds profile/model IDs to allowed runtimes. 分区总管（Zone Lead） and cross-category board checks are off by default. Even when enabled, lightweight categories can remain two-tier; complex ones can use three tiers. `GET /api/harness/bus?teamId=…&category=…` returns conversation summaries plus only the selected board's `watchCategories` and category's `stewardFeed`. `DELETE` with the same query clears that scope, never a sibling conversation. Worklogs require a single `agentId` and optionally `teamId` and `limit` (1–50).
+`POST /api/swarm/test` runs an isolated MCP `initialize` + `tools/list` handshake against `swarm/swarm_mcp_server.py` and optionally verifies the upstream `/models` endpoint when `testUpstream: true`.
+
+## Live Swarm Board & Usage
+
+`GET /api/swarm/boards` and `GET /api/swarm/board?swarmId=…&channel=…` read live swarm state (`meta.json`, `plan.json`, `roster.json`, `channels.json`, `board.jsonl`) from `SWARM_STATE_DIR/swarms/`. `GET /api/swarm/board/screenshot?swarmId=…&seq=…&index=…` serves only validated image files referenced by a recorded board message. `POST /api/swarm/board/post`, `POST /api/swarm/board/kill`, and `DELETE /api/swarm/board?swarmId=…` operate under `.swarm.lock`.
+
+`GET /api/swarm/usage` aggregates cumulative session token usage from `SWARM_STATE_DIR/swarms/*/sessions/*.json` (`source: "swarm"`) alongside read-only historical totals from legacy `~/.gemini/antigravity/plugin_data/{phuket-harness,gpt-astra-subagent}` (`source: "legacy"`).
 
 <!-- Generated route tables -->
 
@@ -23,19 +29,17 @@ Preview returns redacted before/after text. Apply and remove affect only selecte
 | `PUT /api/settings` | `Partial<AppSettings>` | 200 | `AppSettings` |
 | `PATCH /api/settings` | `Partial<AppSettings>` | 200 | `AppSettings` |
 | `GET /api/switch/status` | `void` | 200 | `LocalSwitchStatus` |
-| `GET /api/subagent` | `void` | 200 | `SubagentStatus` |
-| `PUT /api/subagent` | `SaveSubagentRequest` | 200 | `SubagentStatus` |
-| `GET /api/subagent/usage` | `void` | 200 | `SubagentUsageResponse` |
-| `POST /api/subagent/preview-diff` | `ApplySubagentRequest` | 200 | `SubagentDiffPreview` |
-| `POST /api/subagent/apply` | `ApplySubagentRequest` | 200 | `ApplySubagentResult` |
-| `POST /api/subagent/remove` | `RemoveSubagentRequest` | 200 | `ApplySubagentResult` |
-| `POST /api/subagent/test` | `SubagentTestRequest` | 200 | `SubagentTestResult` |
-| `GET /api/harness` | `void` | 200 | `HarnessStatus` |
-| `PUT /api/harness` | `SaveHarnessRequest` | 200 | `HarnessStatus` |
-| `POST /api/harness/preview-diff` | `ApplyHarnessRequest` | 200 | `HarnessDiffPreview` |
-| `POST /api/harness/apply` | `ApplyHarnessRequest` | 200 | `ApplyHarnessResult` |
-| `POST /api/harness/remove` | `RemoveHarnessRequest` | 200 | `ApplyHarnessResult` |
-| `POST /api/harness/test` | `HarnessTestRequest` | 200 | `HarnessTestResult` |
-| `GET /api/harness/bus` | `HarnessBusQuery` | 200 | `HarnessBusSnapshot` |
-| `GET /api/harness/worklogs` | `HarnessWorklogQuery` | 200 | `HarnessWorklogResponse` |
-| `DELETE /api/harness/bus` | `HarnessBusQuery` | 204 | `void` |
+| `GET /api/swarm` | `void` | 200 | `SwarmStatus` |
+| `PUT /api/swarm` | `SaveSwarmRequest` | 200 | `SwarmStatus` |
+| `POST /api/swarm/preview-diff` | `ApplySwarmRequest` | 200 | `SwarmDiffPreview` |
+| `POST /api/swarm/apply` | `ApplySwarmRequest` | 200 | `ApplySwarmResult` |
+| `POST /api/swarm/remove` | `RemoveSwarmRequest` | 200 | `ApplySwarmResult` |
+| `POST /api/swarm/cleanup-legacy` | `CleanupLegacyRequest` | 200 | `CleanupLegacyResult` |
+| `POST /api/swarm/test` | `SwarmTestRequest` | 200 | `SwarmTestResult` |
+| `GET /api/swarm/boards` | `void` | 200 | `SwarmBoardsResponse` |
+| `GET /api/swarm/board` | `SwarmBoardQuery` | 200 | `SwarmBoardSnapshot` |
+| `GET /api/swarm/board/screenshot` | `SwarmScreenshotQuery` | 200 | `ArrayBuffer` |
+| `POST /api/swarm/board/post` | `PostSwarmBoardRequest` | 200 | `PostSwarmBoardResponse` |
+| `POST /api/swarm/board/kill` | `KillSwarmMemberRequest` | 200 | `KillSwarmMemberResponse` |
+| `DELETE /api/swarm/board` | `DeleteSwarmBoardQuery` | 204 | `void` |
+| `GET /api/swarm/usage` | `void` | 200 | `SwarmUsageResponse` |

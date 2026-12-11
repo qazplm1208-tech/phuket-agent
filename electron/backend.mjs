@@ -37,7 +37,7 @@ export function request(route, timeout = 1200) {
 async function healthy(timeout) {
   try {
     const result = await request('/health', timeout);
-    return result.ok === true && result.app === 'phuket-agent' && result.apiVersion === 1;
+    return result.ok === true && result.app === 'phuket-agent' && result.apiVersion === 2;
   } catch { return false; }
 }
 export async function ensureBackend(isQuitting) {

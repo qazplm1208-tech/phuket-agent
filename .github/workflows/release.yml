@@ -53,7 +53,7 @@ jobs:
             New-Item -ItemType Directory -Path $tmp -Force | Out-Null
             "TMPDIR=$tmp" >> $env:GITHUB_ENV
           }
-          foreach ($entry in @{PHUKET_AGENT_USER_HOME='home'; PHUKET_AGENT_HOME='agent'; PHUKET_SWITCH_HOME='empty-switch'; PLUGIN_DATA='plugin-data'}.GetEnumerator()) {
+          foreach ($entry in @{PHUKET_AGENT_USER_HOME='home'; PHUKET_AGENT_HOME='agent'; PHUKET_SWITCH_HOME='empty-switch'; PLUGIN_DATA='plugin-data'; SWARM_STATE_DIR='swarm-data'}.GetEnumerator()) {
             $dir = Join-Path $root $entry.Value
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
             "$($entry.Key)=$dir" >> $env:GITHUB_ENV
@@ -61,8 +61,8 @@ jobs:
       - run: npm ci
       - run: node scripts/api-contract.mjs --check
       - run: npm run typecheck
-      - run: python -m py_compile subagent/astra_mcp_server.py subagent/harness_mcp_server.py
-      - run: python -m unittest discover -s subagent -p 'test_*.py' -v
+      - run: python -I -S -B -m py_compile swarm/swarm_engine.py swarm/swarm_mcp_server.py
+      - run: python -I -S -B -m unittest discover -s swarm -p 'test_*.py' -v
       - run: npm test
       - name: Build Windows NSIS and portable targets
         if: runner.os == 'Windows'
@@ -129,12 +129,47 @@ jobs:
             [[ -s "release/$asset" ]] || { echo "Missing or empty: $asset" >&2; exit 1; }
             paths+=("release/$asset")
           done
-          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" --verify-tag --draft --title "Phuket Agent $RELEASE_TAG" --notes-file CHANGELOG.md
-          fi
-          gh release upload "$RELEASE_TAG" "${paths[@]}" --clobber
-          published=$(gh release view "$RELEASE_TAG" --json assets)
-          for asset in "${assets[@]}"; do
-            jq -e --arg name "$asset" 'any(.assets[]; .name == $name and .size > 0)' <<< "$published" >/dev/null
+          retry() {
+            local max=$1 delay=$2
+            shift 2
+            local n=1
+            until "$@"; do
+              if (( n >= max )); then
+                return 1
+              fi
+              echo "Attempt $n/$max failed; retrying in ${delay}s..." >&2
+              sleep "$delay"
+              n=$((n + 1))
+            done
+          }
+          ensure_draft() {
+            gh release view "$RELEASE_TAG" >/dev/null 2>&1 || \
+              gh release create "$RELEASE_TAG" --verify-tag --draft --title "Phuket Agent $RELEASE_TAG" --notes-file CHANGELOG.md
+          }
+          retry 4 5 ensure_draft
+          retry 6 5 gh release view "$RELEASE_TAG" --json assets >/dev/null
+          retry 4 5 gh release upload "$RELEASE_TAG" "${paths[@]}" --clobber
+          verified=0
+          for attempt in $(seq 1 12); do
+            if published=$(gh release view "$RELEASE_TAG" --json assets 2>/dev/null); then
+              missing=()
+              for asset in "${assets[@]}"; do
+                if ! jq -e --arg name "$asset" 'any(.assets[]; .name == $name and .size > 0)' <<< "$published" >/dev/null; then
+                  missing+=("$asset")
+                fi
+              done
+              if (( ${#missing[@]} == 0 )); then
+                verified=1
+                break
+              fi
+              echo "Attempt $attempt/12: waiting for release assets (${missing[*]})..."
+            else
+              echo "Attempt $attempt/12: waiting for release $RELEASE_TAG metadata..."
+            fi
+            sleep 5
           done
-          gh release edit "$RELEASE_TAG" --draft=false --prerelease=false
+          if (( verified != 1 )); then
+            echo "Release asset verification failed for $RELEASE_TAG" >&2
+            exit 1
+          fi
+          retry 4 5 gh release edit "$RELEASE_TAG" --draft=false --prerelease=false

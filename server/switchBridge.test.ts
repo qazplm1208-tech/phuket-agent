@@ -89,13 +89,13 @@ test('column rows: SQL booleans, short key masking, supported allowlist and mode
   make(file, db => {
     db.exec('CREATE TABLE providers(id TEXT, name TEXT, group_id TEXT, group_name TEXT, app_type TEXT, protocol TEXT, base_url TEXT, api_key TEXT, model TEXT, available_models TEXT, is_current INTEGER, notes TEXT)');
     const insert = db.prepare('INSERT INTO providers VALUES (?,?,?,?,?,?,?,?,?,?,?,?)');
-    for (const [index, protocol] of ['openai-chat', 'anthropic-messages', 'gemini-native'].entries()) {
+    for (const [index, protocol] of ['openai-chat', 'anthropic-messages', 'gemini-native', 'custom-proto'].entries()) {
       insert.run(`p${index}`, 'Label', 'group', 'Group', 'workbench', protocol, record.baseUrl, 'tiny', 'b', '["a","b","a"]', index === 0 ? 1 : 0, 'local');
     }
   });
   const original = snapshot(file);
   const { groups } = detectLocalSwitch();
-  assert.deepEqual(groups.map(p => [p.supported, p.isCurrent]), [[true, true], [true, false], [false, false]]);
+  assert.deepEqual(groups.map(p => [p.supported, p.isCurrent]), [[true, true], [true, false], [true, false], [false, false]]);
   assert.equal(groups[0].maskedKey, '****');
   assert.ok(!JSON.stringify(groups).includes('tiny'));
   assert.deepEqual(groups[0].models, ['b', 'a']);

@@ -41,7 +41,7 @@ export function redactDshYaml(text: string): string {
   function visit(value: unknown): unknown {
     if (Array.isArray(value)) return value.map(v => visit(v));
     if (isDshMap(value)) return Object.fromEntries(Object.entries(value).map(([k, v]) => {
-      const budget = ['ASTRA_MAX_CONTEXT_TOKENS', 'ASTRA_COMPACT_TRIGGER_TOKENS'].includes(k) &&
+      const budget = ['ASTRA_MAX_CONTEXT_TOKENS', 'ASTRA_COMPACT_TRIGGER_TOKENS', 'SWARM_MAX_CONTEXT_TOKENS'].includes(k) &&
         (typeof v === 'number' || typeof v === 'string') && /^\d{1,7}$/.test(String(v));
       return [k, !budget && (secretField(k) || /headers/i.test(k)) ? '[REDACTED]' : visit(v)];
     }));

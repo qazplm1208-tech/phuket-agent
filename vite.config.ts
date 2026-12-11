@@ -8,7 +8,7 @@ export default defineConfig({
     generateBundle: { order: 'post', handler(_options, bundle) {
       const entry = bundle['index.html'];
       if (entry?.type !== 'asset') throw new Error('Missing workbench entry page');
-      for (const route of ['harness', 'usage', 'settings']) {
+      for (const route of ['models', 'deploy', 'usage', 'settings']) {
         this.emitFile({ type: 'asset', fileName: `${route}/index.html`, source: entry.source });
       }
     } },

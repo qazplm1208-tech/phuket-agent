@@ -1,24 +1,53 @@
-import { harnessRuntimeTypes, type HarnessConfig } from './types.js';
-export const APP_VERSION = '1.0.4';
-export const SUBAGENT_VERSION = '1.8.2';
-export const HARNESS_VERSION = '1.0.0-preview';
+import { swarmClientIds, swarmRuntimeTypes, type SwarmClientId, type SwarmRuntimeType } from './types.js';
+
+export const APP_VERSION = '2.0.0';
+export const SWARM_VERSION = '2.0.0';
 export const DEFAULT_SERVER_PORT = 15730;
 export const GITHUB_REPO_OWNER = 'qazplm1208-tech';
 export const GITHUB_REPO_NAME = 'phuket-agent';
 
-export const DEFAULT_HARNESS_DISPATCH = {
-  allowedRuntimes: [...harnessRuntimeTypes], defaultRuntime: 'astra-native', defaultWorkspaceMode: 'dedicated', defaultMode: 'edit', modelNotes: {},
-} satisfies Pick<HarnessConfig, 'allowedRuntimes' | 'defaultRuntime' | 'defaultWorkspaceMode' | 'defaultMode' | 'modelNotes'>;
-export const DEFAULT_HARNESS_POLICIES = { dispatchOnlyCoordinator: true, autoRecordWorklog: true, enableConflictBoard: true, defaultConflictResources: [] };
-export const HARNESS_RESOURCE_ID = /^[a-z0-9][a-z0-9._:-]{1,63}$/;
-export const HARNESS_RESERVED_AGENT_IDS = ['agent', 'worker', 'subagent', 'bot', 'helper', 'assistant', 'model', 'llm', 'ai', 'task', 'job', 'test', 'tmp', 'temp', 'foo', 'bar', 'demo', 'sample', 'default', 'all', 'coordinator', 'main', 'primary', 'secondary', 'general', 'misc', 'other', 'unknown', 'user', 'system', 'admin'] as const;
-const reservedAgentIds = new Set<string>(HARNESS_RESERVED_AGENT_IDS);
-export function isDescriptiveAgentId(id: string): boolean {
-  return id.length >= 3 && id.length <= 48 && /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(id) && !reservedAgentIds.has(id.replace(/(?:-?\d)+$/, ''));
-}
-export const MIN_SUBAGENT_CONTEXT_TOKENS = 5712;
-export const MAX_SUBAGENT_CONTEXT_TOKENS = 1_000_000;
-export const DEFAULT_HARNESS_STEWARD = {
-  enableCategorySteward: false, crossCategoryBoardConflict: false, stewardProfileId: '', stewardModel: '', stewardRuntime: '',
-} as const;
+export const SWARM_SERVER_NAME = 'phuket-swarm';
+export const LEGACY_HARNESS_SERVER_NAME = 'phuket-harness';
+export const LEGACY_SUBAGENT_SERVER_NAME = 'gpt-astra-subagent';
+
+export const MIN_SWARM_CONTEXT_TOKENS = 5712;
+export const MAX_SWARM_CONTEXT_TOKENS = 1_000_000;
+export const DEFAULT_SWARM_CONTEXT_TOKENS = 1_000_000;
+export const DEFAULT_COMPACT_TRIGGER_PCT = 88;
+export const DEFAULT_COMPACT_KEEP_RECENT_GROUPS = 2;
+
 export const MODEL_SLUG = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$/;
+export const SWARM_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+export const SWARM_MEMBER_NAME = /^[a-z0-9][a-z0-9_-]{0,23}$/;
+export const SWARM_CHANNEL_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+export const SWARM_CLIENT_LABELS: Record<SwarmClientId, string> = {
+  antigravity: 'Antigravity',
+  'claude-code': 'Claude Code',
+  codex: 'Codex',
+  'gemini-cli': 'Gemini CLI',
+  'deepseek-harness': 'DeepSeek Harness',
+  cursor: 'Cursor',
+  windsurf: 'Windsurf',
+  opencode: 'OpenCode',
+  cline: 'Cline',
+};
+
+export const SWARM_RUNTIME_LABELS: Record<SwarmRuntimeType, string> = {
+  native: 'Native',
+  codex: 'Codex',
+  'claude-code': 'Claude Code',
+  'deepseek-harness': 'DSH',
+};
+
+export const DEFAULT_SWARM_TARGETS: Record<SwarmClientId, boolean> = Object.fromEntries(
+  swarmClientIds.map(id => [id, false]),
+) as Record<SwarmClientId, boolean>;
+
+export const DEFAULT_ALLOWED_RUNTIMES: SwarmRuntimeType[] = [...swarmRuntimeTypes];
+
+export function isValidSwarmMemberName(name: string): boolean {
+  if (!SWARM_MEMBER_NAME.test(name)) return false;
+  if (name === 'all' || name === 'coordinator' || name.startsWith('coordinator-')) return false;
+  return true;
+}

@@ -2,7 +2,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { parseSubagentBase } from '../shared/subagentEndpoint.js';
+import { parseSwarmBase } from '../shared/swarmEndpoint.js';
 
 export class ApiError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
@@ -36,7 +36,7 @@ export function getDataDir() {
 }
 export const stripV1 = (url: string) => url.replace(/\/+$/, '').replace(/\/v1$/i, '');
 export const normalizeV1Base = (url: string) => `${stripV1(url)}/v1`;
-export const httpBase = (value: string) => parseSubagentBase(value) !== null;
+export const httpBase = (value: string) => parseSwarmBase(value) !== null;
 export const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 export const own = (value: unknown): Record<string, unknown> => isRecord(value) ? value : {};
 export function pick<T extends object>(value: unknown, fields: readonly (keyof T)[]): Partial<T> {
@@ -46,7 +46,9 @@ export function pick<T extends object>(value: unknown, fields: readonly (keyof T
 export const asNumber = (value: unknown): number | null => (typeof value === 'number' || typeof value === 'string' && value.trim() !== '') && Number.isFinite(Number(value)) ? Number(value) : null;
 export const cacheHitRatePct = (cached: number, input: number) => input > 0 ? Math.round(1000 * Math.max(0, Math.min(cached, input)) / input) / 10 : 0;
 export const secretField = (name: string) => /key|token|authorization|password|passwd|secret|credential|cookie/i.test(name);
-export const redactRecognizable = (text: string) => text.replace(/rt_[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{12,}|\bsk-[A-Za-z0-9_-]+|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|\bBearer\s+[^\s,"'\\]+/gi, '[REDACTED]');
+export const redactRecognizable = (text: string) => text
+  .replace(/rt_[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{12,}|\bsk-[A-Za-z0-9_-]+|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|\bBearer\s+[^\s,"'\\]+/gi, '[REDACTED]')
+  .replace(/\b(?:gh[pousr]_\w{12,}|github_pat_\w{12,}|AKIA[A-Z0-9]{16}|xox[baprs]-[\w-]{8,})/gi, '[REDACTED]');
 
 const localHost = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
 export function loopbackRequest(req: IncomingMessage) {

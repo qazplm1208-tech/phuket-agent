@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.0
+
+- **全面重构为 Phuket Swarm 通用多代理蜂群工作台**：彻底移除旧版单子代理（`gpt-astra-subagent`）与多代理编排预览版（`phuket-harness`：分区总管 / 冲突板 / 工作日志）概念，统一为一套精简、高并发的 `phuket-swarm` MCP 架构（`swarm`、`post_message`、`read_board`、`swarm_wait`）。
+- **无损自动升级迁移**：首次启动 v2.0.0 时自动将现有 v1.x 数据库中的默认连接、多分组 Profile、API 密钥、Phuket Switch 绑定、模型备注、Python 路径和部署目标无损迁移到统一的 `swarm` 配置（自动将 `astra-native` 映射为 `native`），不丢失任何配置。
+- **跨客户端 9 端一键部署与旧版插件清理**：统一部署 `phuket-swarm` 至 Antigravity、Claude Code、Codex、Gemini CLI、DeepSeek Harness（`~/.dsh/cordis.patch.yml` 无损保留 `!!js` 与注释 + `~/.dsh/AGENTS.md`）、Cursor、Windsurf、OpenCode、Cline；提供一键「清理旧版插件」（`POST /api/swarm/cleanup-legacy`）安全移除旧 `phuket-harness` 与 `gpt-astra-subagent` 插件、MCP 条目和规则块（带本地备份），并保留历史用量归档只读查询。
+- **实时蜂群工作台 API 与用量账本**：新增蜂群列表、目标/线程总览、成员状态与工作树清理（`inherit`/`share`/`branch`）、多频道实时留言板发帖与已校验截图预览、以及聚合实时 Swarm 会话与只读历史归档的统一用量统计（含按日趋势与模型拆分）。
+- **OpenAI Responses WebSocket 默认启用 & Gemini Native 支持**：统一支持 `openai-responses`、`openai-chat`、`anthropic-messages` 与 `gemini-native` 四种协议及 `native` / `codex` / `claude-code` / `deepseek-harness` 四种 worker 运行器。
+
 ## 1.0.4
 
 - **默认启用 OpenAI Responses WebSocket 长连接（Astra MCP v1.8.2）**：RFC 6455 客户端仅依赖 Python 标准库，兼容 `python -I -S`，支持 HTTP `CONNECT` 代理、TLS 证书校验、可取消的读取轮询和连接池复用。设置 `ASTRA_RESPONSES_TRANSPORT=http` 可切回 HTTP SSE。

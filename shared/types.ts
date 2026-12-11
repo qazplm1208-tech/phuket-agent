@@ -37,223 +37,208 @@ export interface SystemApplyResult {
   changedPaths: string[];
   warnings?: string[];
 }
-export interface ConfigDiffFile { path: string; before: string | null; after: string | null }
-export const subagentHarnessIds = ['antigravity', 'claude-code', 'codex', 'gemini-cli', 'deepseek-harness', 'cursor', 'windsurf', 'opencode', 'cline'] as const;
-export type SubagentHarnessId = typeof subagentHarnessIds[number];
-export const subagentProtocols = ['openai-responses', 'openai-chat', 'anthropic-messages'] as const;
-export type SubagentProtocol = typeof subagentProtocols[number];
-export type SubagentReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
-export type SubagentMode = 'edit' | 'readonly';
-export type SubagentKeyStorage = 'user-env' | 'mcp-env';
-export type SubagentKeySource = 'manual' | 'phuket-switch';
-export interface SubagentConnection {
-  keySource: SubagentKeySource; switchProviderId: string | null; groupName: string; maskedKey: string;
-  protocol: SubagentProtocol; baseUrl: string; model: string; models: string[]; notes: string;
-  reasoningEffort: SubagentReasoningEffort; maxContextTokens: number;
-}
-export interface SubagentConnectionInput extends Partial<Pick<SubagentConnection, 'keySource' | 'switchProviderId' | 'protocol' | 'baseUrl' | 'model' | 'models' | 'notes' | 'reasoningEffort' | 'maxContextTokens'>> { apiKey?: string; keepExistingKey?: boolean }
-export interface SubagentProfile extends SubagentConnection { id: string; name: string; enabled: boolean }
-export interface SubagentProfileInput extends SubagentConnectionInput { id: string; name: string; enabled?: boolean }
-export interface SubagentConfig extends SubagentConnection {
-  profiles: SubagentProfile[];
-  enableChunkCompaction: boolean; compactTriggerPct: number; compactKeepRecentGroups: number;
-  defaultMode: SubagentMode; maxContextTokens: number; allowModelOverride: boolean; keyStorage: SubagentKeyStorage;
-  writeRules: boolean; pythonPath?: string; customInstructions?: string; targets: Record<SubagentHarnessId, boolean>; updatedAt: string | null;
-}
-export interface SubagentPythonInfo { available: boolean; executable: string | null; version: string | null; meetsMinimum: boolean; error?: string }
-export interface SubagentHarnessState {
-  id: SubagentHarnessId; name: string; detected: boolean; installed: boolean; rulesInstalled: boolean; supportsRules: boolean;
-  installedModel: string | null; installedProtocol: SubagentProtocol | null; installedProfileCount?: number; mcpPath: string; rulesPath: string | null;
-  snippet: string; rulesSnippet: string; notes: string[];
-}
-export interface SubagentStatus { config: SubagentConfig; python: SubagentPythonInfo; userEnvHasKey: boolean; runtimeScriptPath: string; harnesses: SubagentHarnessState[]; updatedAt: string }
-export interface SubagentTokenUsage {
-  inputTokens: number; cachedTokens: number; outputTokens: number; reasoningTokens: number; totalTokens: number; cacheHitRatePct: number;
-}
-export type SubagentUsageSource = 'subagent' | 'harness';
-export interface SubagentSessionUsage extends SubagentTokenUsage {
-  source?: SubagentUsageSource; teamId?: string | null; agentId?: string | null; harnessType?: HarnessRuntimeType | null;
-  profile?: string | null;
-  sessionId: string; cwd: string; mode: SubagentMode | null; reasoningEffort: SubagentReasoningEffort | null; model: string; protocol: SubagentProtocol | null;
-  turns: number; lastInputTokens: number; maxContextTokens: number; compactions: number; chunkCompactions: number; filesChangedCount: number; updatedAt: string | null;
-}
-export interface SubagentWorkerUsage {
-  source?: SubagentUsageSource; teamId?: string | null; agentId?: string | null; harnessType?: HarnessRuntimeType | null;
-  profile?: string | null;
-  workerId: string; workerName: string; sessionId: string; status: 'running' | 'completed' | 'failed' | 'unknown'; model: string; protocol: SubagentProtocol | null;
-  stepsUsed: number; elapsedSeconds: number | null; startedAt: string | null; finishedAt: string | null; usage: SubagentTokenUsage | null;
-}
-export interface SubagentUsageTotals extends SubagentTokenUsage { sessionCount: number; turns: number }
-export interface SubagentUsageByModel extends SubagentUsageTotals { model: string; protocol: SubagentProtocol | null }
-/** Session counters are cumulative. Workers are metadata only, never added to totals. */
-export interface SubagentUsageResponse {
-  bySource?: Record<SubagentUsageSource, SubagentUsageTotals>;
-  totals: SubagentUsageTotals; byModel: SubagentUsageByModel[]; sessions: SubagentSessionUsage[]; workers: SubagentWorkerUsage[]; updatedAt: string;
-}
-export interface SaveSubagentRequest extends SubagentConnectionInput, Partial<Pick<SubagentConfig, 'enableChunkCompaction' | 'compactTriggerPct' | 'compactKeepRecentGroups' | 'defaultMode' | 'allowModelOverride' | 'keyStorage' | 'writeRules' | 'pythonPath' | 'customInstructions'>> { profiles?: SubagentProfileInput[] }
-export interface ApplySubagentRequest extends SaveSubagentRequest { targets: SubagentHarnessId[] }
-export interface ApplySubagentResult { status: SubagentStatus; system: SystemApplyResult }
-export interface RemoveSubagentRequest { targets: SubagentHarnessId[]; removeRules?: boolean }
-export interface SubagentDiffPreview { files: ConfigDiffFile[]; warnings: string[] }
-export interface SubagentTestRequest { profileId?: string; pythonPath?: string; model?: string; protocol?: SubagentProtocol; baseUrl?: string; keySource?: SubagentKeySource; switchProviderId?: string | null; apiKey?: string; testUpstream?: boolean }
-export interface SubagentTestResult {
-  ok: boolean; latencyMs: number; handshakeLatencyMs?: number; pythonExecutable: string | null; pythonVersion: string | null; serverVersion: string | null;
-  toolsCount: number; tools: string[]; effectiveModel: string; effectiveProtocol: SubagentProtocol;
-  upstreamOk?: boolean | null; upstreamError?: string; error?: string; testedAt: string;
+
+export interface ConfigDiffFile {
+  path: string;
+  before: string | null;
+  after: string | null;
 }
 
-export const harnessRuntimeTypes = ['astra-native', 'claude-code', 'codex', 'gemini-cli', 'deepseek-harness', 'opencode'] as const;
-export type HarnessRuntimeType = typeof harnessRuntimeTypes[number];
-export const harnessWorkspaceModes = ['dedicated', 'worktree', 'shared'] as const;
-export type HarnessWorkspaceMode = typeof harnessWorkspaceModes[number];
-export const harnessPeerMessageKinds = ['contract_query', 'contract_answer', 'handoff', 'blocker'] as const;
-export type HarnessPeerMessageKind = typeof harnessPeerMessageKinds[number];
+export const swarmClientIds = [
+  'antigravity',
+  'claude-code',
+  'codex',
+  'gemini-cli',
+  'deepseek-harness',
+  'cursor',
+  'windsurf',
+  'opencode',
+  'cline',
+] as const;
+export type SwarmClientId = typeof swarmClientIds[number];
 
-export interface HarnessAgentConfig {
+export const swarmRuntimeTypes = ['native', 'codex', 'claude-code', 'deepseek-harness'] as const;
+export type SwarmRuntimeType = typeof swarmRuntimeTypes[number];
+
+export const swarmProtocols = ['openai-responses', 'openai-chat', 'anthropic-messages', 'gemini-native'] as const;
+export type SwarmProtocol = typeof swarmProtocols[number];
+
+export const swarmWorkspaceModes = ['inherit', 'share', 'branch'] as const;
+export type SwarmWorkspaceMode = typeof swarmWorkspaceModes[number];
+
+export type SwarmReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type SwarmMode = 'edit' | 'readonly';
+export type SwarmKeySource = 'manual' | 'phuket-switch';
+export type SwarmMemberState = 'working' | 'waiting' | 'stopped' | 'killed';
+
+export interface SwarmProfile {
   id: string;
-  roleName: string;
-  responsibility: string;
+  name: string;
   enabled: boolean;
-  profileId: string;
-  model?: string;
-  reasoningEffort: SubagentReasoningEffort;
+  keySource: SwarmKeySource;
+  switchProviderId: string | null;
+  groupName: string;
+  maskedKey: string;
+  hasKey: boolean;
+  protocol: SwarmProtocol;
+  baseUrl: string;
+  model: string;
+  models: string[];
+  notes: string;
+  reasoningEffort: SwarmReasoningEffort;
   maxContextTokens: number;
-  workspace: string;
-  workspaceMode: HarnessWorkspaceMode;
-  ownedPaths: string[];
-  harnessType: HarnessRuntimeType;
-  mode: SubagentMode;
-  allowOutsideWorkspace: boolean;
-  allowShell: boolean;
-  maxSteps: number;
-  extraArgs: string[];
-  allowPeerMessaging: boolean;
-  customPrompt?: string;
 }
-export interface HarnessConflictResource {
-  resource: string;
-  description: string;
-  matchKeywords: string[];
+
+export interface SwarmProfileInput {
+  id: string;
+  name: string;
+  enabled?: boolean;
+  keySource?: SwarmKeySource;
+  switchProviderId?: string | null;
+  apiKey?: string;
+  keepExistingKey?: boolean;
+  protocol?: SwarmProtocol;
+  baseUrl?: string;
+  model?: string;
+  models?: string[];
+  notes?: string;
+  reasoningEffort?: SwarmReasoningEffort;
+  maxContextTokens?: number;
 }
-export interface HarnessConfig {
-  preview: true;
-  enabled: boolean;
-  allowedRuntimes: HarnessRuntimeType[];
-  defaultRuntime: HarnessRuntimeType;
-  defaultWorkspaceMode: HarnessWorkspaceMode;
-  defaultMode: SubagentMode;
+
+export interface SwarmConfig {
+  profiles: SwarmProfile[];
+  defaultProfileId: string;
+  defaultRuntime: SwarmRuntimeType;
+  defaultWorkspaceMode: SwarmWorkspaceMode;
+  defaultMode: SwarmMode;
+  allowedRuntimes: SwarmRuntimeType[];
   modelNotes: Record<string, string>;
-  modelRuntimes: Record<string, HarnessRuntimeType>;
-  dispatchOnlyCoordinator: boolean;
-  autoRecordWorklog: boolean;
-  enableConflictBoard: boolean;
-  enableCategorySteward: boolean;
-  crossCategoryBoardConflict: boolean;
-  stewardProfileId?: string;
-  stewardModel?: string;
-  stewardRuntime?: HarnessRuntimeType | '';
-  defaultConflictResources: HarnessConflictResource[];
-  strictAntiChatter: boolean;
-  maxPeerMessagesPerTurn: number;
-  maxMessagesPerPair: number;
-  allowAutoWakePeer: boolean;
-  defaultWorkspace: string;
-  teamInstructions?: string;
+  modelRuntimes: Record<string, SwarmRuntimeType>;
+  openaiWebSocket: boolean;
+  maxContextTokens: number;
+  enableChunkCompaction: boolean;
+  compactTriggerPct: number;
+  compactKeepRecentGroups: number;
   writeRules: boolean;
-  agents: HarnessAgentConfig[];
-  targets: Record<SubagentHarnessId, boolean>;
+  pythonPath?: string;
+  customInstructions?: string;
+  targets: Record<SwarmClientId, boolean>;
   updatedAt: string | null;
 }
-export interface HarnessRuntimeInfo {
-  id: HarnessRuntimeType;
+
+export interface SwarmPythonInfo {
+  available: boolean;
+  executable: string | null;
+  version: string | null;
+  meetsMinimum: boolean;
+  error?: string;
+}
+
+export interface SwarmRuntimeInfo {
+  id: SwarmRuntimeType;
   name: string;
   available: boolean;
   executable: string | null;
-  supportsNativePeerTools: boolean;
+  supportsNativeSwarmTools: boolean;
   note: string;
 }
-export interface HarnessClientState {
-  id: SubagentHarnessId;
+
+export interface SwarmClientState {
+  id: SwarmClientId;
   name: string;
   detected: boolean;
   installed: boolean;
   rulesInstalled: boolean;
   supportsRules: boolean;
-  installedAgentCount: number;
-  installedRuntimeCount?: number;
+  legacyHarnessInstalled: boolean;
+  legacySubagentInstalled: boolean;
+  installedVersion: string | null;
+  installedProfileCount: number;
   mcpPath: string;
   rulesPath: string | null;
   snippet: string;
   rulesSnippet: string;
   notes: string[];
 }
-export interface HarnessProfileSummary {
-  id: string;
-  name: string;
-  groupName: string;
-  protocol: SubagentProtocol;
-  model: string;
-  models: string[];
-  isDefault: boolean;
-  notes?: string;
-}
-export interface HarnessStatus {
-  preview: true;
+
+export interface SwarmStatus {
   version: string;
-  config: HarnessConfig;
-  python: SubagentPythonInfo;
-  runtimes: HarnessRuntimeInfo[];
-  availableProfiles: HarnessProfileSummary[];
-  clients: HarnessClientState[];
+  config: SwarmConfig;
+  python: SwarmPythonInfo;
+  runtimes: SwarmRuntimeInfo[];
+  clients: SwarmClientState[];
+  hasLegacyInstalled: boolean;
   runtimeScriptPath: string;
-  strictPromptPreview: string;
+  stateDir: string;
+  rulesPreview: string;
   updatedAt: string;
 }
-export interface SaveHarnessRequest {
-  enabled?: boolean;
-  allowedRuntimes?: HarnessRuntimeType[];
-  defaultRuntime?: HarnessRuntimeType;
-  defaultWorkspaceMode?: HarnessWorkspaceMode;
-  defaultMode?: SubagentMode;
+
+export interface SaveSwarmRequest {
+  profiles?: SwarmProfileInput[];
+  defaultProfileId?: string;
+  defaultRuntime?: SwarmRuntimeType;
+  defaultWorkspaceMode?: SwarmWorkspaceMode;
+  defaultMode?: SwarmMode;
+  allowedRuntimes?: SwarmRuntimeType[];
   modelNotes?: Record<string, string>;
-  modelRuntimes?: Record<string, HarnessRuntimeType>;
-  dispatchOnlyCoordinator?: boolean;
-  autoRecordWorklog?: boolean;
-  enableConflictBoard?: boolean;
-  enableCategorySteward?: boolean;
-  crossCategoryBoardConflict?: boolean;
-  stewardProfileId?: string;
-  stewardModel?: string;
-  stewardRuntime?: HarnessRuntimeType | '';
-  defaultConflictResources?: HarnessConflictResource[];
-  strictAntiChatter?: boolean;
-  maxPeerMessagesPerTurn?: number;
-  maxMessagesPerPair?: number;
-  allowAutoWakePeer?: boolean;
-  defaultWorkspace?: string;
-  teamInstructions?: string;
+  modelRuntimes?: Record<string, SwarmRuntimeType>;
+  openaiWebSocket?: boolean;
+  maxContextTokens?: number;
+  enableChunkCompaction?: boolean;
+  compactTriggerPct?: number;
+  compactKeepRecentGroups?: number;
   writeRules?: boolean;
-  agents?: HarnessAgentConfig[];
+  pythonPath?: string;
+  customInstructions?: string;
 }
-export interface ApplyHarnessRequest extends SaveHarnessRequest { targets: SubagentHarnessId[] }
-export interface RemoveHarnessRequest { targets: SubagentHarnessId[]; removeRules?: boolean }
-export interface HarnessDiffPreview { preview: true; files: ConfigDiffFile[]; warnings: string[] }
-export interface ApplyHarnessResult { status: HarnessStatus; system: SystemApplyResult }
-export interface HarnessTestRequest { agentId?: string; pythonPath?: string }
-export interface HarnessTestAgentCheck {
-  agentId: string;
-  roleName: string;
-  harnessType: HarnessRuntimeType;
-  runtimeAvailable: boolean;
-  workspace: string;
-  workspaceExists: boolean;
-  profileFound: boolean;
-  ok: boolean;
-  issue?: string;
+
+export interface ApplySwarmRequest extends SaveSwarmRequest {
+  targets: SwarmClientId[];
 }
-export interface HarnessTestResult {
+
+export interface RemoveSwarmRequest {
+  targets: SwarmClientId[];
+  removeRules?: boolean;
+}
+
+export interface CleanupLegacyRequest {
+  targets?: SwarmClientId[];
+  removeRules?: boolean;
+}
+
+export interface SwarmDiffPreview {
+  files: ConfigDiffFile[];
+  warnings: string[];
+}
+
+export interface ApplySwarmResult {
+  status: SwarmStatus;
+  system: SystemApplyResult;
+}
+
+export interface CleanupLegacyResult {
+  status: SwarmStatus;
+  system: SystemApplyResult;
+  removedClients: SwarmClientId[];
+  removedPlugins: string[];
+}
+
+export interface SwarmTestRequest {
+  profileId?: string;
+  pythonPath?: string;
+  protocol?: SwarmProtocol;
+  baseUrl?: string;
+  model?: string;
+  keySource?: SwarmKeySource;
+  switchProviderId?: string | null;
+  apiKey?: string;
+  testUpstream?: boolean;
+}
+
+export interface SwarmTestResult {
   ok: boolean;
-  preview: true;
   latencyMs: number;
   handshakeLatencyMs?: number;
   pythonExecutable: string | null;
@@ -261,128 +246,263 @@ export interface HarnessTestResult {
   serverVersion: string | null;
   toolsCount: number;
   tools: string[];
-  agents: HarnessTestAgentCheck[];
+  effectiveModel: string;
+  effectiveProtocol: SwarmProtocol;
+  upstreamOk?: boolean | null;
+  upstreamError?: string;
   error?: string;
   testedAt: string;
 }
-export interface HarnessBusQuery { teamId?: string; category?: string }
-export const harnessStewardFeedKinds = ['dispatch_brief', 'delivery_report', 'blocker_escalation', 'steward_digest'] as const;
-export type HarnessStewardFeedKind = typeof harnessStewardFeedKinds[number];
-export interface HarnessCategorySummary {
-  category: string;
-  stewardAgentId: string | null;
-  activeNoticeCount: number;
-  feedCount: number;
-  blockerCount: number;
-  updatedAt: string | null;
+
+export interface SwarmTokenUsage {
+  inputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  cacheHitRatePct: number;
 }
-export interface HarnessStewardFeedEntry {
-  id: string;
-  category: string;
-  kind: HarnessStewardFeedKind;
-  agentId: string;
-  roleName: string;
-  summary: string;
-  createdAt: string;
-}
-export interface HarnessBusPeer {
-  agentId: string;
-  roleName: string;
-  responsibility: string;
-  harnessType: HarnessRuntimeType;
-  workspace: string;
-  ownedPaths: string[];
-  mode: SubagentMode;
-  status: 'idle' | 'running' | 'completed' | 'failed';
-  updatedAt: string | null;
-}
-export interface HarnessBusMessage {
-  id: string;
-  fromAgent: string;
-  fromRole: string;
-  toAgent: string;
-  kind: HarnessPeerMessageKind;
-  subject: string;
-  body: string;
-  replyTo?: string | null;
-  expectReply: boolean;
-  createdAt: string;
-}
-export interface HarnessBoardNotice {
-  noticeId: string; resource: string; holderAgent: string; holderRole: string;
-  commandSummary: string; executed: boolean; postedAt: string;
-}
-export interface HarnessBoardWaiter { agentId: string; roleName: string; commandSummary: string; enqueuedAt: string }
-export interface HarnessBoardPendingTurn { agentId: string; roleName: string; notifiedAt: string }
-export interface HarnessBoardEvent { id: string; type: string; resource: string; agentId: string; detail: string; createdAt: string }
-export interface HarnessBoardSnapshot {
-  watchCategories?: string[];
-  potentialConflicts: HarnessConflictResource[];
-  activeNotices: HarnessBoardNotice[];
-  queues: Record<string, HarnessBoardWaiter[]>;
-  pendingTurns: Record<string, HarnessBoardPendingTurn>;
-  recentEvents: HarnessBoardEvent[];
-}
-export interface HarnessWorklogAgentSummary { agentId: string; roleName: string; roundsCount: number; latestAt: string | null }
-export interface HarnessWorklogQuery { teamId?: string; agentId: string; limit?: number }
-export interface HarnessWorklogEntry {
-  id: string; roundNumber: number; agentId: string; roleName: string; harnessType: HarnessRuntimeType;
-  workspace: string; model: string; taskSummary: string; howImplemented: string;
-  filesChanged: string[]; commandsRun: { command: string; exitCode: number | null }[];
-  status: string; createdAt: string;
-}
-export interface HarnessWorklogResponse {
-  preview: true; teamId: string; agentId: string; totalRounds: number; entries: HarnessWorklogEntry[]; updatedAt: string;
-}
-export interface HarnessConversationSummary {
-  teamId: string;
+
+export interface SwarmMeta {
+  swarmId: string;
   title: string;
   workspace: string;
-  peerCount: number;
+  createdAt: string | null;
+  updatedAt: string | null;
+  archived: boolean;
+}
+
+export interface SwarmPlanGoal {
+  title: string;
+  line: string;
+}
+
+export interface SwarmPlanThread {
+  id: string;
+  title: string;
+  goal: string;
+  tasks: string[];
+}
+
+export interface SwarmPlan {
+  goal: SwarmPlanGoal | null;
+  tasks: Record<string, string>;
+  threads: SwarmPlanThread[];
+  updatedAt: string | null;
+}
+
+export interface SwarmMember {
+  name: string;
+  model: string;
+  profile: string;
+  runtime: SwarmRuntimeType;
+  state: SwarmMemberState;
+  workspaceMode: SwarmWorkspaceMode;
+  workspacePath: string;
+  channels: string[];
+  parent: string;
+  forkedFrom: string | null;
+  parkedOn: string | null;
+  parkedSince: string | null;
+  lastReadSeq: number;
+  lastPostSeq: number;
+  lastPostAt: string | null;
+  error: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  usage: SwarmTokenUsage;
+}
+
+export interface SwarmChannel {
+  name: string;
+  topic: string;
+  creator: string;
+  archived: boolean;
+  subscribers: string[];
   messageCount: number;
-  activeNoticeCount: number;
-  worklogAgentCount: number;
+  createdAt: string | null;
+}
+
+export interface SwarmScreenshot {
+  path: string;
+  caption: string;
+  seq: number;
+  sender: string;
+  channel: string;
+  ts: string | null;
+  index: number;
+  available: boolean;
+  url: string | null;
+}
+
+export interface SwarmBoardMessage {
+  seq: number;
+  ts: string | null;
+  sender: string;
+  channel: string;
+  text: string;
+  mentions: string[];
+  screenshots: SwarmScreenshot[];
+  kind: string;
+}
+
+export interface SwarmBoardSummary {
+  swarmId: string;
+  title: string;
+  workspace: string;
+  archived: boolean;
+  memberCount: number;
+  workingCount: number;
+  waitingCount: number;
+  stoppedCount: number;
+  killedCount: number;
+  messageCount: number;
+  channelCount: number;
+  screenshotCount: number;
+  latestSeq: number;
   createdAt: string | null;
   updatedAt: string | null;
 }
-export interface HarnessBusSnapshot {
-  preview: true;
-  teamId: string;
-  teams: string[];
-  conversationTitle: string;
-  conversations: HarnessConversationSummary[];
-  category: string;
-  categories: HarnessCategorySummary[];
-  stewardFeed: HarnessStewardFeedEntry[];
-  peers: HarnessBusPeer[];
-  messages: HarnessBusMessage[];
-  board: HarnessBoardSnapshot;
-  worklogAgents: HarnessWorklogAgentSummary[];
+
+export interface SwarmBoardsResponse {
+  swarms: SwarmBoardSummary[];
+  stateDir: string;
   updatedAt: string;
 }
 
-export interface HealthStatus { ok: true; app: 'phuket-agent'; apiVersion: 1; version: string }
-export type Route<Input, Response, Status extends number = 200> = { input: Input; response: Response; status: Status };
+export interface SwarmBoardQuery {
+  swarmId?: string;
+  channel?: string;
+}
+
+export interface SwarmBoardSnapshot {
+  swarmId: string;
+  selectedChannel: string;
+  meta: SwarmMeta;
+  plan: SwarmPlan;
+  members: SwarmMember[];
+  channels: SwarmChannel[];
+  messages: SwarmBoardMessage[];
+  screenshots: SwarmScreenshot[];
+  headSeq: number;
+  updatedAt: string;
+}
+
+export interface PostSwarmBoardRequest {
+  swarmId: string;
+  text: string;
+  channel?: string;
+  sender?: string;
+}
+
+export interface PostSwarmBoardResponse {
+  message: SwarmBoardMessage;
+  headSeq: number;
+}
+
+export interface KillSwarmMemberRequest {
+  swarmId: string;
+  name: string;
+}
+
+export interface KillSwarmMemberResponse {
+  ok: true;
+  swarmId: string;
+  name: string;
+  state: 'killed';
+  updatedAt: string;
+}
+
+export interface DeleteSwarmBoardQuery {
+  swarmId: string;
+}
+
+export interface SwarmScreenshotQuery {
+  swarmId: string;
+  seq: number;
+  index: number;
+}
+
+export type SwarmUsageSource = 'swarm' | 'legacy';
+
+export interface SwarmUsageTotals extends SwarmTokenUsage {
+  sessionCount: number;
+  swarmCount: number;
+  turns: number;
+}
+
+export interface SwarmUsageByModel extends SwarmTokenUsage {
+  model: string;
+  protocol: SwarmProtocol | null;
+  sessionCount: number;
+  turns: number;
+}
+
+export interface SwarmUsageByDay extends SwarmTokenUsage {
+  date: string;
+  source: SwarmUsageSource;
+  sessionCount: number;
+  turns: number;
+}
+
+export interface SwarmSessionUsage extends SwarmTokenUsage {
+  source: SwarmUsageSource;
+  swarmId: string | null;
+  swarmTitle: string | null;
+  memberName: string | null;
+  runtime: SwarmRuntimeType | null;
+  sessionId: string;
+  cwd: string;
+  model: string;
+  profile: string | null;
+  protocol: SwarmProtocol | null;
+  turns: number;
+  maxContextTokens: number;
+  compactions: number;
+  chunkCompactions: number;
+  updatedAt: string | null;
+}
+
+export interface SwarmUsageResponse {
+  totals: SwarmUsageTotals;
+  bySource: Record<SwarmUsageSource, SwarmUsageTotals>;
+  byModel: SwarmUsageByModel[];
+  byDay: SwarmUsageByDay[];
+  sessions: SwarmSessionUsage[];
+  updatedAt: string;
+}
+
+export interface HealthStatus {
+  ok: true;
+  app: 'phuket-agent';
+  apiVersion: 2;
+  version: string;
+}
+
+export type Route<Input, Response, Status extends number = 200> = {
+  input: Input;
+  response: Response;
+  status: Status;
+};
+
 export interface ApiContract {
   'GET /api/health': Route<void, HealthStatus>;
   'GET /api/settings': Route<void, AppSettings>;
   'PUT /api/settings': Route<Partial<AppSettings>, AppSettings>;
   'PATCH /api/settings': Route<Partial<AppSettings>, AppSettings>;
   'GET /api/switch/status': Route<void, LocalSwitchStatus>;
-  'GET /api/subagent': Route<void, SubagentStatus>;
-  'PUT /api/subagent': Route<SaveSubagentRequest, SubagentStatus>;
-  'GET /api/subagent/usage': Route<void, SubagentUsageResponse>;
-  'POST /api/subagent/preview-diff': Route<ApplySubagentRequest, SubagentDiffPreview>;
-  'POST /api/subagent/apply': Route<ApplySubagentRequest, ApplySubagentResult>;
-  'POST /api/subagent/remove': Route<RemoveSubagentRequest, ApplySubagentResult>;
-  'POST /api/subagent/test': Route<SubagentTestRequest, SubagentTestResult>;
-  'GET /api/harness': Route<void, HarnessStatus>;
-  'PUT /api/harness': Route<SaveHarnessRequest, HarnessStatus>;
-  'POST /api/harness/preview-diff': Route<ApplyHarnessRequest, HarnessDiffPreview>;
-  'POST /api/harness/apply': Route<ApplyHarnessRequest, ApplyHarnessResult>;
-  'POST /api/harness/remove': Route<RemoveHarnessRequest, ApplyHarnessResult>;
-  'POST /api/harness/test': Route<HarnessTestRequest, HarnessTestResult>;
-  'GET /api/harness/bus': Route<HarnessBusQuery, HarnessBusSnapshot>;
-  'GET /api/harness/worklogs': Route<HarnessWorklogQuery, HarnessWorklogResponse>;
-  'DELETE /api/harness/bus': Route<HarnessBusQuery, void, 204>;
+  'GET /api/swarm': Route<void, SwarmStatus>;
+  'PUT /api/swarm': Route<SaveSwarmRequest, SwarmStatus>;
+  'POST /api/swarm/preview-diff': Route<ApplySwarmRequest, SwarmDiffPreview>;
+  'POST /api/swarm/apply': Route<ApplySwarmRequest, ApplySwarmResult>;
+  'POST /api/swarm/remove': Route<RemoveSwarmRequest, ApplySwarmResult>;
+  'POST /api/swarm/cleanup-legacy': Route<CleanupLegacyRequest, CleanupLegacyResult>;
+  'POST /api/swarm/test': Route<SwarmTestRequest, SwarmTestResult>;
+  'GET /api/swarm/boards': Route<void, SwarmBoardsResponse>;
+  'GET /api/swarm/board': Route<SwarmBoardQuery, SwarmBoardSnapshot>;
+  'GET /api/swarm/board/screenshot': Route<SwarmScreenshotQuery, ArrayBuffer>;
+  'POST /api/swarm/board/post': Route<PostSwarmBoardRequest, PostSwarmBoardResponse>;
+  'POST /api/swarm/board/kill': Route<KillSwarmMemberRequest, KillSwarmMemberResponse>;
+  'DELETE /api/swarm/board': Route<DeleteSwarmBoardQuery, void, 204>;
+  'GET /api/swarm/usage': Route<void, SwarmUsageResponse>;
 }

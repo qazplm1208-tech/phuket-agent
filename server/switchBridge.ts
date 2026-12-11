@@ -72,7 +72,7 @@ function provider(row: Row) {
     isCurrent: current === true || current === 1 || current === '1' || current === 'true', notes: text(field('notes')) };
 }
 
-const supported = new Set(['openai-responses', 'openai-chat', 'anthropic-messages']);
+const supported = new Set(['openai-responses', 'openai-chat', 'anthropic-messages', 'gemini-native']);
 type Provider = NonNullable<ReturnType<typeof provider>>;
 function project(row: Provider, keys: readonly string[]): DetectedSwitchGroup {
   const clean = (value: string) => {
