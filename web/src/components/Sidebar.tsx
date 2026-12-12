@@ -1,5 +1,4 @@
 import { BookOpen, HardDrive } from 'lucide-react';
-import brand from '../assets/agent.svg';
 import { navigate, pages, type Page } from '../lib/display';
 import { Badge } from './ui';
 
@@ -22,7 +21,18 @@ export function Sidebar({
   return (
     <aside className="sidebar">
       <div className="brand">
-        <img src={brand} alt="" />
+        <span className="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 36 36" width="30" height="30" focusable="false">
+            <path
+              className="brand-glyph-primary"
+              d="m6.5 24 8.6-15 4.8 8.3-3.2 5.6-1.7-3-2.4 4.1Zm12.5 3 6.7-11.6 4.4 7.6-2.3 4Z"
+            />
+            <path
+              className="brand-glyph-secondary"
+              d="m21.4 14.7 2.8-4.8 2.4 4.1-2.8 4.8Z"
+            />
+          </svg>
+        </span>
         <div className="brand-text">
           <b>Phuket Agent</b>
           <span className="brand-sub">Swarm Workbench</span>

@@ -27,9 +27,9 @@ async function listen(s) { s.listen(0, '127.0.0.1'); await once(s, 'listening');
 async function stop(s) { if (!s?.listening) return; const done = once(s, 'close'); s.close(); s.closeAllConnections(); await done; }
 const hash = p => createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 
-// Valid 1x1 emerald PNG for screenshot timeline verification.
+// Valid 1x1 neutral zinc PNG for screenshot timeline verification.
 const samplePng = Buffer.from(
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNQV9f6DwACaQF4Oo4sbAAAAABJRU5ErkJggg==',
   'base64',
 );
 
@@ -536,12 +536,18 @@ async function runWorkbenchSuite(driver) {
     await nav('/');
     await wait('hub overview light ready', h => h.all('.member-card').length === 4);
     await snap('06-swarm-hub-overview-light.png');
+    await evaluate(h => h.all('[role=tab]').find(e => h.text(e).startsWith('留言板'))?.click());
+    await wait('board stream light ready', h => h.all('.msg-card').length >= 3);
+    await snap('07-swarm-hub-board-light.png');
     await nav('/models');
     await wait('models light ready', h => h.all('.group-card').length === 5);
-    await snap('07-models-runtimes-light.png');
+    await snap('08-models-runtimes-light.png');
     await nav('/deploy');
     await wait('deploy light ready', h => !!h.one('[data-testid="legacy-banner"]') && h.all('.client-card').length === 9);
-    await snap('08-deploy-dsh-legacy-light.png');
+    await snap('09-deploy-dsh-legacy-light.png');
+    await nav('/usage');
+    await wait('usage light ready', h => !!h.one('[data-testid="kpi-input"]') && h.all('.model-bar-row').length >= 2);
+    await snap('10-usage-ledger-light.png');
     await setTheme('dark');
   }
 

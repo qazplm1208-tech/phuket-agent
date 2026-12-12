@@ -40,6 +40,7 @@ export function App() {
   const dark = theme === 'system' ? systemDark : theme === 'dark';
   const version = health.data?.version ?? APP_VERSION;
   const checked = useRef('');
+  const startupRefreshed = useRef(false);
   const action = useAction();
   const scroll = useRef<HTMLElement>(null);
 
@@ -135,6 +136,28 @@ export function App() {
       return () => clearTimeout(id);
     }
   }, [toast]);
+
+  useEffect(() => {
+    if (startupRefreshed.current) return;
+    startupRefreshed.current = true;
+    void api('POST /api/swarm/refresh-models', {})
+      .then(res => {
+        if (res.updatedCount > 0) {
+          swarm.accept(res.status);
+          local.reload();
+          if (res.addedModels.length > 0) {
+            const preview = res.addedModels.slice(0, 2).join('、');
+            const suffix = res.addedModels.length > 2 ? ' 等' : '';
+            notify(`已刷新模型列表（新增 ${preview}${suffix}）`);
+          } else {
+            notify(`已刷新模型列表（更新 ${res.updatedCount} 个分组）`);
+          }
+        }
+      })
+      .catch(() => {
+        /* Silent on startup when offline or upstream is unreachable. */
+      });
+  }, []);
 
   const save = useCallback(
     async (v: Partial<AppSettings>) => {

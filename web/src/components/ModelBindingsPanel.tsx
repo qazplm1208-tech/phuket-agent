@@ -1,6 +1,6 @@
 import { useId, useRef, useState, type FormEvent } from 'react';
 import { LockKeyhole, Plus, Trash2 } from 'lucide-react';
-import { MODEL_SLUG } from '../../../shared/constants';
+import { MODEL_SLUG, sortModelsNewestFirst } from '../../../shared/constants';
 import type { DetectedSwitchGroup, SwarmRuntimeType } from '../../../shared/types';
 import { runtimeFullNames } from '../lib/display';
 import { splitModels, type SwarmDraft } from '../lib/swarm';
@@ -77,7 +77,7 @@ export function ModelBindingsPanel({
       key: `profile:${p.id}`,
       profile: p,
       name: p.id === d.defaultProfileId ? `${p.name || '默认分组'} (默认)` : p.name || p.id,
-      models: uniqueModels([p.model, ...splitModels(p.modelsText)]),
+      models: sortModelsNewestFirst(uniqueModels([p.model, ...splitModels(p.modelsText)])),
     })),
     ...groups
       .filter(g => g.supported)
@@ -85,7 +85,7 @@ export function ModelBindingsPanel({
         key: `group:${g.providerId}`,
         profile: null,
         name: g.groupName,
-        models: uniqueModels([g.model, ...g.models]),
+        models: sortModelsNewestFirst(uniqueModels([g.model, ...g.models])),
       })),
   ];
 

@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { SWARM_VERSION } from '../shared/constants.js';
+import { MODEL_SLUG, sortModelsNewestFirst, SWARM_VERSION } from '../shared/constants.js';
 import { parseSwarmBase, swarmApiRoot } from '../shared/swarmEndpoint.js';
 import {
   swarmClientIds,
@@ -7,15 +7,18 @@ import {
   type ApplySwarmResult,
   type CleanupLegacyRequest,
   type CleanupLegacyResult,
+  type RefreshSwarmModelsRequest,
+  type RefreshSwarmModelsResult,
   type RemoveSwarmRequest,
   type SaveSwarmRequest,
   type SwarmDiffPreview,
+  type SwarmProtocol,
   type SwarmStatus,
   type SwarmTestRequest,
   type SwarmTestResult,
 } from '../shared/types.js';
 import { bad, elapsed, isRecord, missing, now } from './common.js';
-import { commitFiles, managedText, swarmPaths, swarmStateDir, type Plan } from './configFiles.js';
+import { commitFiles, managedText, parseJson, swarmPaths, swarmStateDir, type Plan } from './configFiles.js';
 import type { AgentDb, StoredSwarmConfig, StoredSwarmProfile } from './db.js';
 import {
   cleanupLegacyPlan,
@@ -29,6 +32,7 @@ import { bindProfile, forStorage, prepareConfig, resolvedConfig, selectProfile }
 import { detectPython, handshakeSwarm } from './swarmPython.js';
 import { configKeys, publicConfig, publicStrings, safeFile, scrub, secrets } from './swarmRedaction.js';
 import { swarmRulesPreview } from './swarmTemplates.js';
+import { detectLocalSwitch } from './switchBridge.js';
 import * as v from './validation.js';
 
 export function getSwarmStatus(db: AgentDb): SwarmStatus {
@@ -164,7 +168,7 @@ async function readModelList(response: Response) {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      if ((bytes += value.byteLength) > 1024 * 1024) {
+      if ((bytes += value.byteLength) > 2 * 1024 * 1024) {
         await reader.cancel();
         return false;
       }
@@ -175,6 +179,364 @@ async function readModelList(response: Response) {
   } finally {
     reader.releaseLock();
   }
+}
+
+const REFRESH_CONCURRENCY = 4;
+const REFRESH_TIMEOUT_MS = 8000;
+const MAX_MODEL_LIST_BYTES = 2 * 1024 * 1024;
+const MAX_STORED_PROFILE_MODELS = 100;
+
+function isSafeModelSlug(value: string, keys: string[]): boolean {
+  if (!MODEL_SLUG.test(value)) return false;
+  if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]|PHUKET_SWITCH_|PHUKET_SWARM_/i.test(value)) return false;
+  return scrub(value, keys) === value;
+}
+
+function normalizeDiscoveredModel(item: unknown, protocol: SwarmProtocol, keys: string[]): string | null {
+  let raw = '';
+  if (typeof item === 'string') {
+    raw = item;
+  } else if (isRecord(item)) {
+    if (typeof item.id === 'string') raw = item.id;
+    else if (typeof item.name === 'string') raw = item.name;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const cleaned = protocol === 'gemini-native' || /^models\//i.test(trimmed)
+    ? trimmed.replace(/^models\//i, '')
+    : trimmed;
+  return isSafeModelSlug(cleaned, keys) ? cleaned : null;
+}
+
+async function readModelIds(response: Response, protocol: SwarmProtocol, keys: string[]): Promise<string[] | null> {
+  const reader = response.body?.getReader();
+  if (!reader) return null;
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if ((bytes += value.byteLength) > MAX_MODEL_LIST_BYTES) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+    const body: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    const rawList = Array.isArray(body)
+      ? body
+      : isRecord(body)
+        ? (Array.isArray(body.data) ? body.data : Array.isArray(body.models) ? body.models : null)
+        : null;
+    if (!rawList) return null;
+    const found: string[] = [];
+    for (const item of rawList) {
+      const slug = normalizeDiscoveredModel(item, protocol, keys);
+      if (slug) found.push(slug);
+    }
+    return sortModelsNewestFirst(found);
+  } catch {
+    return null;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function fetchModelsAttempt(
+  url: string,
+  headers: Record<string, string>,
+  protocol: SwarmProtocol,
+  keys: string[],
+  signal: AbortSignal,
+  send: typeof fetch,
+): Promise<{ status: number; models: string[] | null }> {
+  try {
+    const response = await send(url, {
+      headers: new Headers(headers),
+      redirect: 'error',
+      signal,
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return { status: response.status, models: null };
+    }
+    return { status: response.status, models: await readModelIds(response, protocol, keys) };
+  } catch {
+    return { status: 0, models: null };
+  }
+}
+
+async function fetchProfileLiveModels(
+  profile: StoredSwarmProfile,
+  keys: string[],
+  send: typeof fetch,
+): Promise<string[] | null> {
+  const parsed = parseSwarmBase(profile.baseUrl);
+  if (!parsed || !profile.apiKey) return null;
+
+  const signal = AbortSignal.timeout(REFRESH_TIMEOUT_MS);
+
+  if (profile.protocol === 'gemini-native') {
+    const primaryUrl = `${swarmApiRoot(parsed, 'gemini-native')}/models`;
+    const primary = await fetchModelsAttempt(
+      primaryUrl,
+      { 'x-goog-api-key': profile.apiKey },
+      'gemini-native',
+      keys,
+      signal,
+      send,
+    );
+    if (primary.models && primary.models.length > 0) return primary.models;
+
+    const cleanPath = parsed.path.replace(/\/+$/, '').replace(/\/models(?:\/[^/]+)?$/i, '');
+    const v1Prefix = /\/v\d+(?:alpha\d*|beta\d*)?$/i.test(cleanPath)
+      ? cleanPath.replace(/\/v\d+(?:alpha\d*|beta\d*)?$/i, '/v1')
+      : `${cleanPath}/v1`;
+    const fallbackUrl = `${parsed.authority}${v1Prefix}/models`;
+
+    if (fallbackUrl !== primaryUrl) {
+      const fallbackGoog = await fetchModelsAttempt(
+        fallbackUrl,
+        { 'x-goog-api-key': profile.apiKey },
+        'gemini-native',
+        keys,
+        signal,
+        send,
+      );
+      if (fallbackGoog.models && fallbackGoog.models.length > 0) return fallbackGoog.models;
+
+      if (fallbackGoog.status === 401 || fallbackGoog.status === 403 || !fallbackGoog.models) {
+        const fallbackBearer = await fetchModelsAttempt(
+          fallbackUrl,
+          { authorization: `Bearer ${profile.apiKey}` },
+          'gemini-native',
+          keys,
+          signal,
+          send,
+        );
+        if (fallbackBearer.models && fallbackBearer.models.length > 0) return fallbackBearer.models;
+        if (fallbackBearer.models) return fallbackBearer.models;
+      }
+      if (fallbackGoog.models) return fallbackGoog.models;
+    }
+    return primary.models;
+  }
+
+  const root = swarmApiRoot(parsed, profile.protocol);
+  const url = `${root}/models`;
+
+  if (profile.protocol === 'anthropic-messages') {
+    const primary = await fetchModelsAttempt(
+      url,
+      { 'x-api-key': profile.apiKey, 'anthropic-version': '2023-06-01' },
+      'anthropic-messages',
+      keys,
+      signal,
+      send,
+    );
+    if (primary.models) return primary.models;
+    if (primary.status === 401 || primary.status === 403) {
+      const fallback = await fetchModelsAttempt(
+        url,
+        { authorization: `Bearer ${profile.apiKey}`, 'anthropic-version': '2023-06-01' },
+        'anthropic-messages',
+        keys,
+        signal,
+        send,
+      );
+      if (fallback.models) return fallback.models;
+    }
+    return null;
+  }
+
+  const result = await fetchModelsAttempt(
+    url,
+    { authorization: `Bearer ${profile.apiKey}` },
+    profile.protocol,
+    keys,
+    signal,
+    send,
+  );
+  return result.models;
+}
+
+async function mapConcurrent<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const index = cursor++;
+      results[index] = await fn(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+function readDeployedProfileModels(): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  const f = swarmPaths();
+  for (const file of [f.runtimeConfig, f.pluginConfig]) {
+    try {
+      const text = managedText(file);
+      if (text === null) continue;
+      const doc = parseJson(text);
+      if (!Array.isArray(doc.profiles)) continue;
+      for (const item of doc.profiles) {
+        if (!isRecord(item) || typeof item.id !== 'string' || !Array.isArray(item.models)) continue;
+        const key = item.id.toLowerCase();
+        if (!map.has(key)) {
+          map.set(key, item.models.filter((m): m is string => typeof m === 'string' && m.trim().length > 0));
+        }
+      }
+    } catch {
+      // Ignore unreadable or non-managed files while sampling baseline.
+    }
+  }
+  return map;
+}
+
+export async function refreshSwarmModels(
+  db: AgentDb,
+  input: RefreshSwarmModelsRequest = {},
+  send: typeof fetch = fetch,
+): Promise<RefreshSwarmModelsResult> {
+  const req = v.refreshSwarmModels.parse(input ?? {});
+  const rawStored = db.get('swarm');
+  const resolved = resolvedConfig(rawStored, false);
+  const switchStatus = detectLocalSwitch();
+  const switchById = new Map(switchStatus.groups.map(g => [g.providerId, g]));
+  const deployedModels = readDeployedProfileModels();
+
+  let targets: StoredSwarmProfile[];
+  if (req.profileId) {
+    const match = resolved.profiles.find(p => p.id.toLowerCase() === req.profileId!.toLowerCase());
+    if (!match) throw missing('Swarm profile');
+    targets = [match];
+  } else {
+    targets = resolved.profiles.filter(p => p.enabled);
+  }
+
+  const keys = secrets(db, configKeys(resolved));
+  const fetched = await mapConcurrent(targets, REFRESH_CONCURRENCY, async profile => ({
+    profile,
+    liveModels: await fetchProfileLiveModels(profile, keys, send),
+  }));
+
+  const nextStored: StoredSwarmConfig = {
+    ...rawStored,
+    targets: { ...rawStored.targets },
+    modelNotes: { ...rawStored.modelNotes },
+    modelRuntimes: { ...rawStored.modelRuntimes },
+    allowedRuntimes: [...rawStored.allowedRuntimes],
+    profiles: rawStored.profiles.map(p => ({ ...p, models: [...p.models] })),
+  };
+
+  let updatedCount = 0;
+  const addedModels: string[] = [];
+  const refreshedProfiles: string[] = [];
+  const errors: Array<{ profileId: string; name: string }> = [];
+
+  for (const { profile, liveModels } of fetched) {
+    if (liveModels === null) {
+      errors.push({ profileId: scrub(profile.id, keys), name: scrub(profile.name, keys) });
+      continue;
+    }
+
+    refreshedProfiles.push(profile.id);
+    const idx = nextStored.profiles.findIndex(p => p.id.toLowerCase() === profile.id.toLowerCase());
+    if (idx < 0) continue;
+
+    const storedProfile = nextStored.profiles[idx];
+    const switchGroup =
+      profile.keySource === 'phuket-switch' && profile.switchProviderId
+        ? switchById.get(profile.switchProviderId)
+        : undefined;
+    const switchModels = switchGroup ? [switchGroup.model, ...switchGroup.models] : [];
+
+    const candidates = [
+      ...liveModels,
+      ...switchModels,
+      ...(profile.keySource === 'manual' ? storedProfile.models : []),
+      storedProfile.model,
+    ].filter(m => Boolean(m) && isSafeModelSlug(m, keys));
+
+    let nextModels = sortModelsNewestFirst(candidates);
+    if (nextModels.length > MAX_STORED_PROFILE_MODELS) {
+      const capped = nextModels.slice(0, MAX_STORED_PROFILE_MODELS);
+      if (storedProfile.model && !capped.some(m => m.toLowerCase() === storedProfile.model.toLowerCase())) {
+        capped[capped.length - 1] = storedProfile.model;
+        nextModels = sortModelsNewestFirst(capped);
+      } else {
+        nextModels = capped;
+      }
+    }
+
+    const deployedBaseline = deployedModels.get(profile.id.toLowerCase());
+    const baseline =
+      storedProfile.models.length > 1
+        ? storedProfile.models
+        : deployedBaseline?.length
+          ? [...storedProfile.models, ...deployedBaseline]
+          : profile.models;
+    const baselineSet = new Set(baseline.map(m => m.toLowerCase()));
+    for (const m of nextModels) {
+      if (!baselineSet.has(m.toLowerCase())) addedModels.push(m);
+    }
+
+    const dbChanged = !isDeepStrictEqual(storedProfile.models, nextModels);
+    const deployedChanged = deployedBaseline !== undefined && !isDeepStrictEqual(deployedBaseline, nextModels);
+    if (dbChanged || deployedChanged) {
+      nextStored.profiles[idx] = { ...storedProfile, models: nextModels };
+      updatedCount++;
+    }
+  }
+
+  if (updatedCount > 0) {
+    const stored = forStorage(nextStored);
+    if (!isDeepStrictEqual(stored, rawStored)) {
+      stored.updatedAt = now();
+    }
+    const freshResolved = resolvedConfig(stored, false);
+    const freshKeys = secrets(db, configKeys(freshResolved));
+    const plan: Plan = new Map();
+    const configText = renderSwarmConfigFile(freshResolved, false, freshKeys);
+    if (
+      Buffer.byteLength(configText) <= 2 * 1024 * 1024 &&
+      freshResolved.profiles.some(p => p.enabled && p.baseUrl && p.model && p.apiKey)
+    ) {
+      const f = swarmPaths();
+      for (const file of [f.runtimeConfig, f.pluginConfig]) {
+        try {
+          if (managedText(file) !== null) plan.set(file, configText);
+        } catch {
+          // Skip unreadable or linked deployed targets without failing refresh.
+        }
+      }
+    }
+    if (plan.size > 0) {
+      plan.swarm = { config: stored };
+      commitFiles(db, 'Refresh Swarm model catalogs', plan);
+    } else if (!isDeepStrictEqual(stored, rawStored)) {
+      db.set('swarm', stored);
+    }
+  }
+
+  return publicStrings(
+    {
+      status: getSwarmStatus(db),
+      updatedCount,
+      addedModels: sortModelsNewestFirst(addedModels),
+      refreshedProfiles,
+      errors,
+    },
+    keys,
+  );
 }
 
 export async function testSwarm(db: AgentDb, input: SwarmTestRequest = {}, send: typeof fetch = fetch): Promise<SwarmTestResult> {

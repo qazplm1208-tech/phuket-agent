@@ -7,7 +7,7 @@ import type { HealthStatus } from '../shared/types.js';
 import { ApiError, bad, loopbackRequest, missing } from './common.js';
 import type { AgentDb } from './db.js';
 import { deleteBoard, getSwarmBoard, killBoardMember, listSwarmBoards, postBoardMessage, readBoardScreenshot } from './swarmBoard.js';
-import { applySwarm, cleanupLegacy, getSwarmStatus, previewSwarm, removeSwarm, saveSwarmConfig, testSwarm } from './swarmManager.js';
+import { applySwarm, cleanupLegacy, getSwarmStatus, previewSwarm, refreshSwarmModels, removeSwarm, saveSwarmConfig, testSwarm } from './swarmManager.js';
 import { getSwarmUsage } from './swarmUsage.js';
 import { detectLocalSwitch } from './switchBridge.js';
 import { deleteSwarmBoardQuery, settings, swarmBoardQuery } from './validation.js';
@@ -66,6 +66,7 @@ export function createApp(db: AgentDb) {
   app.post('/api/swarm/apply', (req, res) => res.json(applySwarm(db, req.body)));
   app.post('/api/swarm/remove', (req, res) => res.json(removeSwarm(db, req.body)));
   app.post('/api/swarm/cleanup-legacy', (req, res) => res.json(cleanupLegacy(db, req.body)));
+  app.post('/api/swarm/refresh-models', async (req, res) => res.json(await refreshSwarmModels(db, req.body)));
   app.post('/api/swarm/test', async (req, res) => res.json(await testSwarm(db, req.body)));
 
   app.get('/api/swarm/boards', (_req, res) => res.json(listSwarmBoards(db)));

@@ -17,6 +17,7 @@ import {
   type DeleteSwarmBoardQuery,
   type KillSwarmMemberRequest,
   type PostSwarmBoardRequest,
+  type RefreshSwarmModelsRequest,
   type RemoveSwarmRequest,
   type SaveSwarmRequest,
   type SwarmBoardQuery,
@@ -34,7 +35,7 @@ const text = (max: number, min = 0) => string(max, min, singleLine);
 const multiline = (max: number, min = 0) => string(max, min, s => !/PHUKET_SWITCH_|PHUKET_SWARM_|\x00/i.test(s));
 const model = string(256, 1, s => MODEL_SLUG.test(s) && singleLine(s));
 const profileId = string(64, 1, s => /^[a-z0-9][a-z0-9._-]*$/i.test(s) && singleLine(s));
-const effort = choice(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+const effort = choice(['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
 const mode = choice(['edit', 'readonly']);
 const context = integer(MIN_SWARM_CONTEXT_TOKENS, MAX_SWARM_CONTEXT_TOKENS);
 const runtime = choice(swarmRuntimeTypes);
@@ -158,6 +159,7 @@ export const saveSwarm = schema(v => checkRuntimes(fields<SaveSwarmRequest>(v, s
 export const applySwarm = schema(v => checkRuntimes(fields<ApplySwarmRequest>(v, { ...swarmFields, targets }, ['targets'])));
 export const removeSwarm = schema(v => fields<RemoveSwarmRequest>(v, { targets, removeRules: boolean }, ['targets']));
 export const cleanupLegacy = schema(v => fields<CleanupLegacyRequest>(v ?? {}, { targets, removeRules: boolean }));
+export const refreshSwarmModels = schema(v => fields<RefreshSwarmModelsRequest>(v ?? {}, { profileId }));
 export const testSwarm = schema(v => {
   const r = oneSource(fields<SwarmTestRequest>(v ?? {}, { ...endpoint, profileId, pythonPath: text(4096), testUpstream: boolean }));
   if (r.profileId && Object.keys(endpoint).some(k => Object.hasOwn(r, k))) {

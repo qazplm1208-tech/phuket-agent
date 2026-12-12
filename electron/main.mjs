@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { app, BrowserWindow, dialog, ipcMain, Menu, net, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, net, shell } from 'electron';
 import { ensureBackend, request, selectUiURL, stopOwnedBackend, webURL } from './backend.mjs';
 import { createTray } from './tray.mjs';
 import { createUpdater } from './updater.mjs';
@@ -37,7 +37,7 @@ function registerIPC() {
   handle('window:toggleMaximize', () => win.isMaximized() ? win.unmaximize() : win.maximize());
   handle('window:close', () => win.close());
   handle('window:isMaximized', () => win.isMaximized());
-  handle('window:setTheme', theme => win.setBackgroundColor(theme === 'dark' ? '#202724' : '#fafbf9'));
+  handle('window:setTheme', theme => win.setBackgroundColor(theme === 'dark' ? '#09090B' : '#FAFAFA'));
   handle('app:openExternal', value => {
     const url = webURL(value);
     if (!url) throw new Error('Expected an HTTP(S) URL');
@@ -53,7 +53,7 @@ function registerIPC() {
 }
 function createWindow() {
   const window = new BrowserWindow({
-    title: 'Phuket Agent', icon: path.join(import.meta.dirname, 'icon.png'), backgroundColor: '#fafbf9',
+    title: 'Phuket Agent', icon: path.join(import.meta.dirname, 'icon.png'), backgroundColor: nativeTheme.shouldUseDarkColors ? '#09090B' : '#FAFAFA',
     width: 1110, height: 740, minWidth: 680, minHeight: 480, show: false, autoHideMenuBar: true,
     ...(process.platform === 'win32' ? { frame: false } : process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' } : {}),
     webPreferences: { preload: path.join(import.meta.dirname, 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false },

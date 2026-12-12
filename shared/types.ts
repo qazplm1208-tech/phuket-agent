@@ -66,7 +66,7 @@ export type SwarmProtocol = typeof swarmProtocols[number];
 export const swarmWorkspaceModes = ['inherit', 'share', 'branch'] as const;
 export type SwarmWorkspaceMode = typeof swarmWorkspaceModes[number];
 
-export type SwarmReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type SwarmReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | 'persistent';
 export type SwarmMode = 'edit' | 'readonly';
 export type SwarmKeySource = 'manual' | 'phuket-switch';
 export type SwarmMemberState = 'working' | 'waiting' | 'stopped' | 'killed';
@@ -223,6 +223,18 @@ export interface CleanupLegacyResult {
   system: SystemApplyResult;
   removedClients: SwarmClientId[];
   removedPlugins: string[];
+}
+
+export interface RefreshSwarmModelsRequest {
+  profileId?: string;
+}
+
+export interface RefreshSwarmModelsResult {
+  status: SwarmStatus;
+  updatedCount: number;
+  addedModels: string[];
+  refreshedProfiles: string[];
+  errors: Array<{ profileId: string; name: string }>;
 }
 
 export interface SwarmTestRequest {
@@ -497,6 +509,7 @@ export interface ApiContract {
   'POST /api/swarm/apply': Route<ApplySwarmRequest, ApplySwarmResult>;
   'POST /api/swarm/remove': Route<RemoveSwarmRequest, ApplySwarmResult>;
   'POST /api/swarm/cleanup-legacy': Route<CleanupLegacyRequest, CleanupLegacyResult>;
+  'POST /api/swarm/refresh-models': Route<RefreshSwarmModelsRequest, RefreshSwarmModelsResult>;
   'POST /api/swarm/test': Route<SwarmTestRequest, SwarmTestResult>;
   'GET /api/swarm/boards': Route<void, SwarmBoardsResponse>;
   'GET /api/swarm/board': Route<SwarmBoardQuery, SwarmBoardSnapshot>;

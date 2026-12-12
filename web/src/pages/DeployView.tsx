@@ -238,7 +238,7 @@ export function DeployView({
                       {c.rulesInstalled ? '规则已写入' : '支持规则'}
                     </Badge>
                   )}
-                  {c.id === 'deepseek-harness' && <Badge tone="violet">DSH YAML</Badge>}
+                  {c.id === 'deepseek-harness' && <Badge tone="runtime">DSH YAML</Badge>}
                   {hasLegacy && (
                     <Badge tone="amber">
                       含旧版 {[c.legacyHarnessInstalled && 'harness', c.legacySubagentInstalled && 'subagent'].filter(Boolean).join('+')}

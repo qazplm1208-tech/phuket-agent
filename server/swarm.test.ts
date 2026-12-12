@@ -1,17 +1,19 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import fs from 'node:fs';
+import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { SWARM_SERVER_NAME, SWARM_VERSION } from '../shared/constants.js';
+import { sortModelsNewestFirst, SWARM_SERVER_NAME, SWARM_VERSION } from '../shared/constants.js';
 import {
   swarmClientIds,
   type ApplySwarmResult,
   type CleanupLegacyResult,
   type KillSwarmMemberResponse,
   type PostSwarmBoardResponse,
+  type RefreshSwarmModelsResult,
   type SwarmBoardSnapshot,
   type SwarmBoardsResponse,
   type SwarmStatus,
@@ -21,7 +23,7 @@ import { createApp } from './app.js';
 import { legacyPaths, swarmPaths, swarmStateDir } from './configFiles.js';
 import { AgentDb } from './db.js';
 import { DshJsExpr, dshPatch } from './dshYaml.js';
-import { testSwarm } from './swarmManager.js';
+import { refreshSwarmModels, testSwarm } from './swarmManager.js';
 import { switchDbPath } from './switchBridge.js';
 import { isolate } from './test/fixtures.js';
 
@@ -600,6 +602,332 @@ test('testSwarm verifies upstream protocols and MCP handshake', async t => {
     assert.ok(res.tools.includes('post_message'));
     assert.ok(res.tools.includes('read_board'));
     assert.ok(res.tools.includes('swarm_wait'));
+  } finally {
+    db.close();
+  }
+});
+
+test('sortModelsNewestFirst orders newer versions and flagship tiers first while deduplicating', () => {
+  const gpt = sortModelsNewestFirst([
+    'codex-auto-review',
+    'gpt-5.6-sol',
+    'gpt-6.2-astra',
+    'gpt-6-astra',
+    'gpt-6.3-astra',
+    'GPT-6.3-ASTRA',
+    'gpt-6.2-sol',
+    '  ',
+    'gpt-6.1-sol-fast',
+    'gpt-6.1-sol',
+  ]);
+  assert.deepEqual(gpt, [
+    'gpt-6.3-astra',
+    'gpt-6.2-astra',
+    'gpt-6.2-sol',
+    'gpt-6.1-sol',
+    'gpt-6.1-sol-fast',
+    'gpt-6-astra',
+    'gpt-5.6-sol',
+    'codex-auto-review',
+  ]);
+
+  const claude = sortModelsNewestFirst([
+    'claude-3-5-sonnet-20241022',
+    'claude-opus-4-5-20251101',
+    'claude-opus-4-8',
+    'claude-sonnet-5-5',
+    'claude-opus-5',
+    'claude-opus-5-5',
+    'claude-haiku-5-5',
+  ]);
+  assert.deepEqual(claude, [
+    'claude-opus-5-5',
+    'claude-sonnet-5-5',
+    'claude-haiku-5-5',
+    'claude-opus-5',
+    'claude-opus-4-8',
+    'claude-opus-4-5-20251101',
+    'claude-3-5-sonnet-20241022',
+  ]);
+});
+
+test('POST /api/swarm/refresh-models discovers new models, preserves selections/notes/persistent effort, hot-syncs swarm.json, and handles offline errors safely', async t => {
+  isolate(t);
+  const f = swarmPaths();
+  const switchKey = 'sk-refresh-switch-secret-9988';
+  const anthropicKey = 'sk-ant-refresh-secret-7766';
+  const offlineKey = 'sk-offline-secret-5544';
+
+  let upstreamHasNewModels = false;
+  const upstream = createServer((req, res) => {
+    if (req.url === '/openai/v1/models' && req.headers.authorization === `Bearer ${switchKey}`) {
+      const models = upstreamHasNewModels
+        ? ['gpt-6.1-sol', 'gpt-6.2-astra', 'gpt-6.3-astra', 'gpt-6.2-sol']
+        : ['gpt-6.1-sol', 'gpt-6.2-astra', 'gpt-6.2-sol'];
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: models.map(id => ({ id })) }));
+      return;
+    }
+    if (
+      req.url === '/anthropic/v1/models' &&
+      req.headers['x-api-key'] === anthropicKey &&
+      req.headers['anthropic-version'] === '2023-06-01'
+    ) {
+      const models = upstreamHasNewModels
+        ? ['claude-opus-4-8', 'claude-opus-5-5']
+        : ['claude-opus-4-8'];
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: models.map(id => ({ id })) }));
+      return;
+    }
+    res.writeHead(401);
+    res.end();
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const upstreamPort = (upstream.address() as AddressInfo).port;
+  const upstreamOrigin = `http://127.0.0.1:${upstreamPort}`;
+
+  // Reserve and immediately close a local port to simulate an offline endpoint cleanly.
+  const dead = createServer();
+  dead.listen(0, '127.0.0.1');
+  await once(dead, 'listening');
+  const deadPort = (dead.address() as AddressInfo).port;
+  await new Promise<void>(done => dead.close(() => done()));
+
+  t.after(async () => {
+    upstream.closeAllConnections();
+    await new Promise<void>(done => upstream.close(() => done()));
+  });
+
+  makeSwitchDb([
+    {
+      id: 'sw-astra',
+      name: 'Only astra',
+      groupName: 'Only astra',
+      protocol: 'openai-responses',
+      baseUrl: `${upstreamOrigin}/openai/v1`,
+      apiKey: switchKey,
+      model: 'gpt-6.2-astra',
+      availableModels: ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-sol'],
+      notes: 'astra pool',
+    },
+  ]);
+
+  await withServer(async (base, db) => {
+    const applyRes = await fetch(`${base}/swarm/apply`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targets: ['antigravity', 'codex'],
+        defaultProfileId: 'default',
+        modelNotes: { 'gpt-6.2-astra': 'Primary coding lead' },
+        modelRuntimes: { 'gpt-6.2-astra': 'native', 'claude-opus-4-8': 'claude-code' },
+        profiles: [
+          {
+            id: 'default',
+            name: 'Default Astra',
+            enabled: true,
+            keySource: 'phuket-switch',
+            switchProviderId: 'sw-astra',
+            model: 'gpt-6.2-astra',
+            reasoningEffort: 'persistent',
+          },
+          {
+            id: 'claude',
+            name: 'Claude Pool',
+            enabled: true,
+            keySource: 'manual',
+            protocol: 'anthropic-messages',
+            baseUrl: `${upstreamOrigin}/anthropic/v1`,
+            apiKey: anthropicKey,
+            model: 'claude-opus-4-8',
+            models: ['claude-opus-4-8'],
+            reasoningEffort: 'ultra',
+          },
+          {
+            id: 'offline',
+            name: `Offline ${offlineKey}`,
+            enabled: true,
+            keySource: 'manual',
+            protocol: 'openai-chat',
+            baseUrl: `http://127.0.0.1:${deadPort}/v1`,
+            apiKey: offlineKey,
+            model: 'gpt-6-sol',
+            models: ['gpt-6-sol'],
+            reasoningEffort: 'high',
+          },
+          {
+            id: 'disabled-one',
+            name: 'Disabled Pool',
+            enabled: false,
+            keySource: 'manual',
+            protocol: 'openai-responses',
+            baseUrl: `http://127.0.0.1:${deadPort}/v1`,
+            apiKey: 'sk-disabled-unused',
+            model: 'gpt-5.5',
+            models: ['gpt-5.5'],
+            reasoningEffort: 'medium',
+          },
+        ],
+      }),
+    });
+    assert.equal(applyRes.status, 200);
+    assert.ok(fs.existsSync(f.runtimeConfig));
+    assert.ok(fs.existsSync(f.pluginConfig));
+
+    // Confirm initial deployed swarm.json lacks gpt-6.3-astra and has persistent/ultra efforts.
+    const beforeRuntimeCfg = JSON.parse(fs.readFileSync(f.runtimeConfig, 'utf8'));
+    assert.equal(beforeRuntimeCfg.profiles[0].reasoning_effort, 'persistent');
+    assert.equal(beforeRuntimeCfg.profiles[1].reasoning_effort, 'ultra');
+    assert.ok(!beforeRuntimeCfg.profiles[0].models.includes('gpt-6.3-astra'));
+
+    // Upstream now exposes gpt-6.3-astra and claude-opus-5-5!
+    upstreamHasNewModels = true;
+    const refreshRes = await fetch(`${base}/swarm/refresh-models`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(refreshRes.status, 200);
+    const refreshText = await refreshRes.text();
+    for (const secret of [switchKey, anthropicKey, offlineKey]) {
+      assert.ok(!refreshText.includes(secret), 'refresh response must never leak API keys');
+    }
+
+    const refreshed = JSON.parse(refreshText) as RefreshSwarmModelsResult;
+    assert.equal(refreshed.updatedCount, 2);
+    assert.deepEqual(refreshed.addedModels, ['gpt-6.3-astra', 'claude-opus-5-5']);
+    assert.deepEqual(refreshed.refreshedProfiles, ['default', 'claude']);
+    assert.equal(refreshed.errors.length, 1);
+    assert.equal(refreshed.errors[0].profileId, 'offline');
+    assert.ok(!refreshed.errors[0].name.includes(offlineKey));
+
+    // Selected models, reasoningEffort, modelNotes, and modelRuntimes are strictly preserved.
+    const defaultProfile = refreshed.status.config.profiles.find(p => p.id === 'default')!;
+    const claudeProfile = refreshed.status.config.profiles.find(p => p.id === 'claude')!;
+    assert.equal(defaultProfile.model, 'gpt-6.2-astra');
+    assert.equal(defaultProfile.reasoningEffort, 'persistent');
+    assert.equal(defaultProfile.models[0], 'gpt-6.3-astra');
+    assert.deepEqual(defaultProfile.models, ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-sol']);
+    assert.equal(claudeProfile.model, 'claude-opus-4-8');
+    assert.equal(claudeProfile.reasoningEffort, 'ultra');
+    assert.deepEqual(claudeProfile.models, ['claude-opus-5-5', 'claude-opus-4-8']);
+    assert.deepEqual(refreshed.status.config.modelNotes, { 'gpt-6.2-astra': 'Primary coding lead' });
+    assert.deepEqual(refreshed.status.config.modelRuntimes, { 'gpt-6.2-astra': 'native', 'claude-opus-4-8': 'claude-code' });
+
+    // Persisted in phuket-agent.db without storing Switch credentials/endpoints.
+    const stored = db.get('swarm');
+    const storedDefault = stored.profiles.find(p => p.id === 'default')!;
+    assert.equal(storedDefault.apiKey, '');
+    assert.equal(storedDefault.baseUrl, '');
+    assert.equal(storedDefault.models[0], 'gpt-6.3-astra');
+
+    // Deployed swarm.json files are hot-synced atomically.
+    for (const file of [f.runtimeConfig, f.pluginConfig]) {
+      const cfg = JSON.parse(fs.readFileSync(file, 'utf8'));
+      assert.equal(cfg.profiles[0].model, 'gpt-6.2-astra');
+      assert.equal(cfg.profiles[0].reasoning_effort, 'persistent');
+      assert.equal(cfg.profiles[0].models[0], 'gpt-6.3-astra');
+      assert.equal(cfg.profiles[0].api_key, switchKey);
+      assert.equal(cfg.profiles[1].models[0], 'claude-opus-5-5');
+    }
+
+    // Second refresh targeting default profile is idempotent (updatedCount = 0), even after reopening AgentDb.
+    const reopened = new AgentDb();
+    try {
+      const persistedDefault = reopened.get('swarm').profiles.find(p => p.id === 'default')!;
+      assert.equal(persistedDefault.models[0], 'gpt-6.3-astra');
+      assert.equal(persistedDefault.model, 'gpt-6.2-astra');
+    } finally {
+      reopened.close();
+    }
+    const secondRes = await fetch(`${base}/swarm/refresh-models`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ profileId: 'default' }),
+    });
+    assert.equal(secondRes.status, 200);
+    const second = (await secondRes.json()) as RefreshSwarmModelsResult;
+    assert.equal(second.updatedCount, 0);
+    assert.deepEqual(second.addedModels, []);
+    assert.deepEqual(second.refreshedProfiles, ['default']);
+    assert.deepEqual(second.errors, []);
+
+    // Unknown profileId returns 404.
+    const missingRes = await fetch(`${base}/swarm/refresh-models`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ profileId: 'does-not-exist' }),
+    });
+    assert.equal(missingRes.status, 404);
+  });
+});
+
+test('refreshSwarmModels supports gemini-native /v1beta/models fallback to /v1/models and strips models/ prefix', async t => {
+  isolate(t);
+  const geminiKey = 'AIzaGeminiRefreshTest987654';
+  const db = new AgentDb();
+  try {
+    db.set('swarm', {
+      ...db.get('swarm'),
+      defaultProfileId: 'gem',
+      profiles: [
+        {
+          id: 'gem',
+          name: 'Gemini Native',
+          enabled: true,
+          keySource: 'manual',
+          switchProviderId: null,
+          groupName: '',
+          maskedKey: '****7654',
+          hasKey: true,
+          apiKey: geminiKey,
+          protocol: 'gemini-native',
+          baseUrl: 'https://gemini.example.test/v1beta',
+          model: 'gemini-2.5-pro',
+          models: ['gemini-2.5-pro'],
+          notes: '',
+          reasoningEffort: 'persistent',
+          maxContextTokens: 1_000_000,
+        },
+      ],
+    });
+
+    const calls: Array<{ url: string; goog: string | null; auth: string | null; redirect: RequestInit['redirect'] }> = [];
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const url = String(input);
+      calls.push({ url, goog: headers.get('x-goog-api-key'), auth: headers.get('authorization'), redirect: init?.redirect });
+      if (url.endsWith('/v1beta/models')) {
+        return new Response('not found', { status: 404 });
+      }
+      if (url.endsWith('/v1/models') && headers.get('x-goog-api-key') === geminiKey) {
+        return Response.json({
+          models: [
+            { name: 'models/gemini-2.5-pro' },
+            { name: 'models/gemini-3.5-pro' },
+            { name: `models/${geminiKey}` },
+          ],
+        });
+      }
+      return new Response('unauthorized', { status: 401 });
+    }) as typeof fetch;
+
+    const res = await refreshSwarmModels(db, {}, mockFetch);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].url, 'https://gemini.example.test/v1beta/models');
+    assert.equal(calls[0].goog, geminiKey);
+    assert.equal(calls[0].redirect, 'error');
+    assert.equal(calls[1].url, 'https://gemini.example.test/v1/models');
+    assert.equal(calls[1].goog, geminiKey);
+    assert.equal(calls[1].redirect, 'error');
+
+    assert.equal(res.updatedCount, 1);
+    assert.deepEqual(res.addedModels, ['gemini-3.5-pro']);
+    assert.deepEqual(res.status.config.profiles[0].models, ['gemini-3.5-pro', 'gemini-2.5-pro']);
+    assert.equal(res.status.config.profiles[0].model, 'gemini-2.5-pro');
+    assert.ok(!JSON.stringify(res).includes(geminiKey));
   } finally {
     db.close();
   }

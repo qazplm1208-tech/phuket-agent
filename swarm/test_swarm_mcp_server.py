@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive unit tests for Phuket Swarm v2.0.0 (pure Python 3.10+ stdlib).
+"""Comprehensive unit tests for Phuket Swarm v2.0.1 (pure Python 3.10+ stdlib).
 
 Run with:
     python -I -S -B -m unittest discover -s swarm -p "test_*.py" -v
@@ -257,7 +257,7 @@ def _basic_config(base_url: str, *, openai_websocket: bool = True, extra_profile
     if extra_profiles:
         profiles.extend(extra_profiles)
     return {
-        "version": "2.0.0",
+        "version": "2.0.1",
         "default_profile": "default",
         "default_runtime": "native",
         "default_workspace_mode": "inherit",
@@ -447,7 +447,7 @@ class TestMcpProtocolAndStdio(unittest.TestCase):
             self.assertEqual(proc.returncode, 0)
             by_id = {r["id"]: r for r in replies}
             init_res = by_id[1]["result"]
-            self.assertEqual(init_res["serverInfo"], {"name": "phuket-swarm", "version": "2.0.0"})
+            self.assertEqual(init_res["serverInfo"], {"name": "phuket-swarm", "version": "2.0.1"})
             self.assertIn("watch_command", init_res["instructions"])
             self.assertNotIn("sk-test-secret", json.dumps(init_res))
 
@@ -1346,6 +1346,75 @@ class TestExternalCliConfigInjection(unittest.TestCase):
             finally:
                 engine.find_cli_executable = orig_find
                 rt.shutdown()
+
+    def test_persistent_and_ultra_reasoning_efforts(self) -> None:
+        self.assertIn("ultra", engine.VALID_EFFORTS)
+        self.assertIn("persistent", engine.VALID_EFFORTS)
+        self.assertEqual(
+            engine.VALID_EFFORTS,
+            ("none", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"),
+        )
+
+        seen_payloads: list[dict[str, Any]] = []
+
+        def handler(req: dict[str, Any], _headers: dict[str, str]) -> list[dict[str, Any]]:
+            seen_payloads.append(req)
+            return [
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "r_persistent",
+                        "status": "completed",
+                        "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}],
+                        "usage": {"input_tokens": 10, "output_tokens": 5},
+                    },
+                }
+            ]
+
+        srv = LocalResponsesWsServer(handler=handler)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_dict = _basic_config(srv.base_url)
+                cfg_dict["profiles"][0]["reasoning_effort"] = "persistent"
+                cfg_dict["profiles"][1]["reasoning_effort"] = "ultra"
+                cfg_path = _write_swarm_config(Path(tmp) / "swarm.json", cfg_dict)
+                cfg = engine.load_config(cfg_path)
+                self.assertEqual(cfg.profiles["default"].reasoning_effort, "persistent")
+                self.assertEqual(cfg.profiles["ccmax"].reasoning_effort, "ultra")
+
+                out = engine.call_llm_api(
+                    input_items=[{"role": "user", "content": "think deeply"}],
+                    model="gpt-6.3-astra",
+                    protocol="openai-responses",
+                    base_url=srv.base_url,
+                    api_key="sk-test-persistent",
+                    reasoning_effort="persistent",
+                    use_websocket=False,
+                )
+                self.assertTrue(out["output"])
+                self.assertEqual(seen_payloads[-1].get("reasoning"), {"effort": "persistent"})
+
+                mcp_spec = {"command": "python", "args": ["server.py"], "env": {"SWARM_MEMBER": "w1"}}
+                codex_toml = engine.build_codex_config(
+                    profile=cfg.profiles["default"],
+                    model="gpt-6.3-astra",
+                    effort="persistent",
+                    mcp_spec=mcp_spec,
+                    redactor=cfg.redactor(),
+                )
+                self.assertIn('model_reasoning_effort = "persistent"', codex_toml)
+
+                dsh_overlay, _ = engine.build_dsh_overlay(
+                    profile=cfg.profiles["default"],
+                    model="gpt-6.3-astra",
+                    effort="persistent",
+                    mcp_spec=mcp_spec,
+                    redactor=cfg.redactor(),
+                )
+                default_model_plugin = next(p for p in dsh_overlay if p.get("id") == "agent-default-model")
+                self.assertEqual(default_model_plugin["config"]["reasoningEffort"], "persistent")
+        finally:
+            srv.close()
 
 
 if __name__ == "__main__":

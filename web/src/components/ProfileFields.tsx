@@ -6,7 +6,16 @@ import { mask, protocols } from '../lib/display';
 import { groupBinding, independentProfile, splitModels, type ProfileDraft } from '../lib/swarm';
 import { Field } from './ui';
 
-const efforts: SwarmReasoningEffort[] = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+const efforts: ReadonlyArray<readonly [SwarmReasoningEffort, string]> = [
+  ['none', 'none'],
+  ['low', 'low'],
+  ['medium', 'medium'],
+  ['high', 'high'],
+  ['xhigh', 'xhigh'],
+  ['max', 'max'],
+  ['ultra', 'ultra'],
+  ['persistent', 'persistent · 持久思考'],
+];
 
 export function ProfileFields({
   p,
@@ -128,9 +137,9 @@ export function ProfileFields({
           value={p.reasoningEffort}
           onChange={e => patch({ reasoningEffort: e.target.value as SwarmReasoningEffort })}
         >
-          {efforts.map(v => (
+          {efforts.map(([v, label]) => (
             <option key={v} value={v}>
-              {v}
+              {label}
             </option>
           ))}
         </select>

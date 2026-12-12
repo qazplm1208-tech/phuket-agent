@@ -22,7 +22,6 @@ import type {
   SwarmBoardMessage,
   SwarmBoardSummary,
   SwarmMember,
-  SwarmRuntimeType,
   SwarmScreenshot,
 } from '../../../shared/types';
 import { api, useAction, useLoad } from '../lib/api';
@@ -42,20 +41,13 @@ import { Badge, Btn, Empty, IconBtn, Loading, Modal, Notice, Tabs } from '../com
 type HubTab = 'overview' | 'board';
 type MemberFilter = 'all' | 'working' | 'waiting' | 'ended';
 
-function runtimeTone(rt: SwarmRuntimeType): '' | 'good' | 'blue' | 'violet' | 'amber' {
-  if (rt === 'native') return 'good';
-  if (rt === 'codex') return 'blue';
-  if (rt === 'claude-code') return 'violet';
-  return 'amber';
-}
-
-function messageSemanticTag(msg: SwarmBoardMessage): { label: string; tone: 'good' | 'bad' | 'blue' | 'violet' | 'amber'; cls: string } | null {
+function messageSemanticTag(msg: SwarmBoardMessage): { label: string; tone: 'good' | 'bad' | 'runtime'; dot?: boolean; cls: string } | null {
   const t = msg.text;
-  if (msg.kind === 'done' || /\[done\]/i.test(t)) return { label: 'DONE', tone: 'good', cls: 'tag-done' };
-  if (msg.kind === 'stall' || /\[stall\]/i.test(t)) return { label: 'STALL', tone: 'bad', cls: 'tag-stall' };
-  if (/\[contract\]/i.test(t)) return { label: 'CONTRACT', tone: 'violet', cls: '' };
-  if (msg.kind === 'brief' || /\[brief\]/i.test(t)) return { label: 'BRIEF', tone: 'blue', cls: '' };
-  if (msg.kind === 'plan' || /\[plan\]/i.test(t)) return { label: 'PLAN', tone: 'amber', cls: '' };
+  if (msg.kind === 'done' || /\[done\]/i.test(t)) return { label: 'DONE', tone: 'good', dot: true, cls: 'tag-done' };
+  if (msg.kind === 'stall' || /\[stall\]/i.test(t)) return { label: 'STALL', tone: 'bad', dot: true, cls: 'tag-stall' };
+  if (/\[contract\]/i.test(t)) return { label: 'CONTRACT', tone: 'runtime', cls: '' };
+  if (msg.kind === 'brief' || /\[brief\]/i.test(t)) return { label: 'BRIEF', tone: 'runtime', cls: '' };
+  if (msg.kind === 'plan' || /\[plan\]/i.test(t)) return { label: 'PLAN', tone: 'runtime', cls: '' };
   return null;
 }
 
@@ -604,12 +596,12 @@ export function SwarmHubView({
 
                             <div className="member-pills">
                               <Badge>{m.model || 'default'}</Badge>
-                              <Badge tone={runtimeTone(m.runtime)}>{runtimes[m.runtime] || m.runtime}</Badge>
+                              <Badge tone="runtime">{runtimes[m.runtime] || m.runtime}</Badge>
                               <Badge>
                                 <GitBranch size={10} aria-hidden />
                                 {m.workspaceMode}
                               </Badge>
-                              {m.forkedFrom && <Badge tone="violet">fork:{m.forkedFrom}</Badge>}
+                              {m.forkedFrom && <Badge>fork:{m.forkedFrom}</Badge>}
                               {m.channels
                                 .filter(c => c !== 'main')
                                 .map(c => (
@@ -752,7 +744,7 @@ export function SwarmHubView({
                               </span>
                               <span className="msg-name">@{msg.sender}</span>
                               <Badge>#{msg.channel}</Badge>
-                              {tag && <Badge tone={tag.tone}>{tag.label}</Badge>}
+                              {tag && <Badge tone={tag.tone} dot={tag.dot}>{tag.label}</Badge>}
                             </div>
                             <span className="msg-time">{shortTime(msg.ts)}</span>
                           </header>

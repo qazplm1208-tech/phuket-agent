@@ -72,7 +72,7 @@ const defaults: Documents = {
   swarm: defaultSwarmConfig(),
 };
 
-const reasoningEfforts: readonly SwarmReasoningEffort[] = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+const reasoningEfforts: readonly SwarmReasoningEffort[] = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
 const modes: readonly SwarmMode[] = ['edit', 'readonly'];
 
 function asStr(v: unknown, fallback = ''): string {
@@ -119,7 +119,10 @@ function mapLegacyProfile(raw: Record<string, unknown>, id: string, name: string
     : null;
   const apiKey = keySource === 'manual' ? asStr(raw.apiKey) : '';
   const model = asStr(raw.model);
-  const models = [...new Set([model, ...asStrList(raw.models)].filter(Boolean))];
+  const rawModels = asStrList(raw.models);
+  const models = model && !rawModels.some(m => m.toLowerCase() === model.toLowerCase())
+    ? [model, ...rawModels]
+    : rawModels;
   return {
     id,
     name: name || id,

@@ -12,6 +12,8 @@ The management API listens on loopback (`127.0.0.1:15730`). Errors use `{ "error
 
 `POST /api/swarm/cleanup-legacy` cleanly removes legacy `phuket-harness` and `gpt-astra-subagent` MCP entries, Antigravity plugin folders, legacy shared runtimes, and marked rule blocks across requested or all 9 clients with local backups, without deleting historical usage logs.
 
+`POST /api/swarm/refresh-models` queries each enabled profile's live upstream models endpoint (`/v1/models`, or `/v1beta/models` with `/v1/models` fallback for `gemini-native`), merges and sorts discovered models newest-first without overwriting user selections or notes, persists changes to `phuket-agent.db`, and atomically hot-syncs existing deployed `swarm.json` files.
+
 `POST /api/swarm/test` runs an isolated MCP `initialize` + `tools/list` handshake against `swarm/swarm_mcp_server.py` and optionally verifies the upstream `/models` endpoint when `testUpstream: true`.
 
 ## Live Swarm Board & Usage
@@ -35,6 +37,7 @@ The management API listens on loopback (`127.0.0.1:15730`). Errors use `{ "error
 | `POST /api/swarm/apply` | `ApplySwarmRequest` | 200 | `ApplySwarmResult` |
 | `POST /api/swarm/remove` | `RemoveSwarmRequest` | 200 | `ApplySwarmResult` |
 | `POST /api/swarm/cleanup-legacy` | `CleanupLegacyRequest` | 200 | `CleanupLegacyResult` |
+| `POST /api/swarm/refresh-models` | `RefreshSwarmModelsRequest` | 200 | `RefreshSwarmModelsResult` |
 | `POST /api/swarm/test` | `SwarmTestRequest` | 200 | `SwarmTestResult` |
 | `GET /api/swarm/boards` | `void` | 200 | `SwarmBoardsResponse` |
 | `GET /api/swarm/board` | `SwarmBoardQuery` | 200 | `SwarmBoardSnapshot` |

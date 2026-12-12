@@ -153,6 +153,37 @@ export function ModelsView({
     });
   }
 
+  function refreshModels() {
+    void action.run('刷新模型列表', async () => {
+      const res = await api('POST /api/swarm/refresh-models', {});
+      accept(res.status);
+      refreshGroups();
+      setDraft(old => {
+        if (!old) return null;
+        const byId = new Map(res.status.config.profiles.map(p => [p.id.toLowerCase(), p]));
+        const profiles = old.profiles.map(p => {
+          const fresh = p.savedId ? byId.get(p.savedId.toLowerCase()) : undefined;
+          return fresh ? { ...p, modelsText: fresh.models.join(', ') } : p;
+        });
+        const next = { ...old, profiles };
+        return JSON.stringify(next) === JSON.stringify(formSwarm(res.status.config)) ? null : next;
+      });
+      if (res.addedModels.length > 0) {
+        const preview = res.addedModels.slice(0, 2).join('、');
+        const suffix = res.addedModels.length > 2 ? ' 等' : '';
+        notify(`已刷新模型列表（新增 ${preview}${suffix}）`);
+      } else if (res.updatedCount > 0) {
+        notify(`已刷新模型列表（更新 ${res.updatedCount} 个分组）`);
+      } else if (res.errors.length > 0 && res.refreshedProfiles.length === 0) {
+        notify(`未能从上游拉取模型列表（${res.errors.length} 个分组连接失败）`);
+      } else if (res.refreshedProfiles.length === 0) {
+        notify('当前没有可刷新的启用分组');
+      } else {
+        notify('模型列表已是最新');
+      }
+    });
+  }
+
   function runTest(target: ProfileDraft | null, upstream: boolean) {
     void action.run(upstream ? '测试上游连接' : '本机握手测试', async () => {
       const p = target ?? defaultProfile;
@@ -194,6 +225,9 @@ export function ModelsView({
         badge={draft ? <Badge tone="amber">未保存</Badge> : undefined}
         action={
           <div className="row wrap">
+            <Btn icon={RefreshCw} disabled={busy} onClick={refreshModels}>
+              刷新模型
+            </Btn>
             <Btn icon={Activity} disabled={busy} onClick={() => runTest(defaultProfile ?? null, false)}>
               本机握手
             </Btn>
@@ -359,7 +393,7 @@ export function ModelsView({
                       </Badge>
                     )}
                     <Badge>{protocols[p.protocol]}</Badge>
-                    {p.model && <Badge tone="blue">{p.model}</Badge>}
+                    {p.model && <Badge tone="runtime">{p.model}</Badge>}
                     {p.keySource === 'phuket-switch' && <Badge tone="good">Switch</Badge>}
                     {!p.enabled && <Badge>已停用</Badge>}
                   </div>
@@ -601,7 +635,7 @@ export function ModelsView({
             <Badge tone={testResult.ok ? 'good' : 'amber'} dot>
               {testResult.ok ? '连接就绪' : '需要检查'}
             </Badge>
-            <Badge tone="blue">{testResult.latencyMs} ms 总耗时</Badge>
+            <Badge>{testResult.latencyMs} ms 总耗时</Badge>
             {testResult.handshakeLatencyMs != null && (
               <Badge>{testResult.handshakeLatencyMs} ms 握手</Badge>
             )}

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.1
+
+- **全新极简黑白灰单色工作台（Vercel / Raycast 质感）**：全面去除亮/暗双主题中的大面积绿色底偏与荧光块，深色采用纯炭黑底（`#09090B`）+ 纯白高对比主按钮，浅色采用纯白/微灰底 + 纯黑主按钮，仅保留 6px 微小状态点指示运行/等待/异常；同步更新 Electron 启动背景消除启动闪绿。
+- **启动自动刷新模型列表与 `swarm.json` 热同步**：每次打开应用自动在后台静默拉取各已启用 Profile 的最新模型（按版本倒序排序，自动识别 `gpt-6.3-astra` 等新模型），持久化并原子热同步至已部署的 `swarm.json`；「模型与引擎」页新增单色风「刷新模型」手动按钮。
+- **支持 `ultra` 与 `persistent`（持久思考）档位**：扩展前后端校验、数据库迁移与纯标准库蜂群引擎 `VALID_EFFORTS`，完整支持向 OpenAI Responses、Codex 与 DSH 透传 `ultra` 及 `persistent` 档位。
+
 ## 2.0.0
 
 - **全面重构为 Phuket Swarm 通用多代理蜂群工作台**：彻底移除旧版单子代理（`gpt-astra-subagent`）与多代理编排预览版（`phuket-harness`：分区总管 / 冲突板 / 工作日志）概念，统一为一套精简、高并发的 `phuket-swarm` MCP 架构（`swarm`、`post_message`、`read_board`、`swarm_wait`）。

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phuket Swarm MCP Server (`phuket-swarm`, v2.0.0).
+"""Phuket Swarm MCP Server (`phuket-swarm`, v2.0.1).
 
 Pure Python 3.10+ stdlib JSON-RPC 2.0 MCP stdio server + `--wait-board` CLI watcher.
 Runs cleanly under `python -I -S -B`.
@@ -522,7 +522,7 @@ def run_stdio_server() -> None:
 def run_cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog=SERVER_NAME,
-        description="Phuket Swarm v2.0.0 MCP server and board watcher.",
+        description="Phuket Swarm v2.0.1 MCP server and board watcher.",
     )
     parser.add_argument(
         "--wait-board",

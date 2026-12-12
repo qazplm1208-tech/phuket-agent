@@ -1,4 +1,4 @@
-import { DEFAULT_SWARM_CONTEXT_TOKENS, MODEL_SLUG } from '../shared/constants.js';
+import { DEFAULT_SWARM_CONTEXT_TOKENS, MODEL_SLUG, sortModelsNewestFirst } from '../shared/constants.js';
 import { parseSwarmBase } from '../shared/swarmEndpoint.js';
 import {
   swarmProtocols,
@@ -29,7 +29,7 @@ export function bindProfile(p: StoredSwarmProfile, required: boolean): StoredSwa
     if (required) throw bad('The bound Switch provider is unavailable, unsupported, or has no usable credential.');
     return { ...p, apiKey: '', maskedKey: '', hasKey: false, groupName: '', baseUrl: '', models: [] };
   }
-  const models = group.models.filter(validModel);
+  const models = sortModelsNewestFirst([...group.models.filter(validModel), ...p.models.filter(validModel)]);
   const model = p.model && (!models.length || models.includes(p.model)) ? p.model : models[0] || '';
   if (required && !validModel(model)) throw bad('Select a valid model for this provider.');
   return {
@@ -41,7 +41,7 @@ export function bindProfile(p: StoredSwarmProfile, required: boolean): StoredSwa
     hasKey: true,
     groupName: group.groupName,
     model,
-    models: [...new Set([model, ...models].filter(Boolean))],
+    models: sortModelsNewestFirst([model, ...models].filter(Boolean)),
   };
 }
 
@@ -93,8 +93,15 @@ export function selectProfile(
   if (keySource === 'phuket-switch') {
     const id = req.switchProviderId === undefined ? base.switchProviderId : req.switchProviderId;
     if (!id || req.apiKey !== undefined) throw bad('Choose one local Switch provider.');
+    const sameBinding = id === base.switchProviderId;
     const bound = bindProfile(
-      { ...next, apiKey: '', switchProviderId: id, model: req.model ?? (id === base.switchProviderId ? base.model : '') },
+      {
+        ...next,
+        apiKey: '',
+        switchProviderId: id,
+        model: req.model ?? (sameBinding ? base.model : ''),
+        models: sameBinding ? base.models : [],
+      },
       true,
     );
     if ((req.baseUrl && req.baseUrl !== bound.baseUrl) || (req.protocol && req.protocol !== bound.protocol)) {
@@ -193,11 +200,19 @@ export function prepareConfig(
   return c;
 }
 
-/** Store only the Switch binding and chosen model, never a copy of a Switch credential or endpoint. */
+/** Store only the Switch binding, chosen model, and cached public model slugs—never a Switch credential or endpoint. */
 export function forStorage(c: StoredSwarmConfig): StoredSwarmConfig {
   const strip = (p: StoredSwarmProfile): StoredSwarmProfile =>
     p.keySource === 'phuket-switch'
-      ? { ...p, apiKey: '', maskedKey: '', hasKey: false, groupName: '', baseUrl: '', models: [] }
+      ? {
+          ...p,
+          apiKey: '',
+          maskedKey: '',
+          hasKey: false,
+          groupName: '',
+          baseUrl: '',
+          models: sortModelsNewestFirst(p.models.filter(validModel)),
+        }
       : { ...p, maskedKey: maskApiKey(p.apiKey), hasKey: Boolean(p.apiKey) };
   return { ...c, profiles: c.profiles.map(strip) };
 }

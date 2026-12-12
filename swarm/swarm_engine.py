@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phuket Swarm v2.0.0 core engine (pure Python 3.10+ stdlib).
+"""Phuket Swarm v2.0.1 core engine (pure Python 3.10+ stdlib).
 
 Provides:
 - Config loading & secret redaction (`SWARM_CONFIG_FILE`, default ~/.phuket-agent/swarm/server/swarm.json)
@@ -53,14 +53,14 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 # ---------------------------------------------------------------------------
 
 SERVER_NAME = "phuket-swarm"
-SERVER_VERSION = "2.0.0"
+SERVER_VERSION = "2.0.1"
 SUPPORTED_MCP_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
 
 VALID_PROTOCOLS = ("openai-responses", "openai-chat", "anthropic-messages", "gemini-native")
 VALID_RUNTIMES = ("native", "codex", "claude-code", "deepseek-harness")
 VALID_WORKSPACE_MODES = ("inherit", "share", "branch")
 VALID_MODES = ("edit", "readonly")
-VALID_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+VALID_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 VALID_MEMBER_STATES = ("working", "waiting", "stopped", "killed")
 VALID_MESSAGE_KINDS = ("brief", "message", "done", "stall", "system", "plan")
 
@@ -4430,11 +4430,14 @@ class SwarmRuntime:
         with self._lock:
             cancels = list(self._active_workers.values())
             threads = list(self._worker_threads.values())
+            watcher = self._watcher_thread
         for ev in cancels:
             ev.set()
         deadline = time.monotonic() + 3.0
         for t in threads:
             t.join(timeout=max(0.0, deadline - time.monotonic()))
+        if watcher is not None and watcher.is_alive() and watcher is not threading.current_thread():
+            watcher.join(timeout=max(0.0, deadline - time.monotonic()))
 
     def _ensure_watcher(self, store: SwarmStore, head_seq: int = 0) -> None:
         if self._is_child_mcp or self._shutdown_event.is_set():

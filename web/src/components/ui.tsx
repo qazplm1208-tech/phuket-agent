@@ -42,7 +42,7 @@ export function Badge({
   id,
 }: {
   children: ReactNode;
-  tone?: '' | 'good' | 'amber' | 'bad' | 'blue' | 'violet';
+  tone?: '' | 'good' | 'amber' | 'bad' | 'blue' | 'violet' | 'runtime';
   dot?: boolean;
   pulse?: boolean;
   id?: string;
