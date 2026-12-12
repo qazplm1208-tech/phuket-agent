@@ -1,7 +1,7 @@
 import { swarmClientIds, swarmRuntimeTypes, type SwarmClientId, type SwarmRuntimeType } from './types.js';
 
-export const APP_VERSION = '2.0.1';
-export const SWARM_VERSION = '2.0.1';
+export const APP_VERSION = '2.0.2';
+export const SWARM_VERSION = '2.0.2';
 export const DEFAULT_SERVER_PORT = 15730;
 export const GITHUB_REPO_OWNER = 'qazplm1208-tech';
 export const GITHUB_REPO_NAME = 'phuket-agent';

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive unit tests for Phuket Swarm v2.0.1 (pure Python 3.10+ stdlib).
+"""Comprehensive unit tests for Phuket Swarm v2.0.2 (pure Python 3.10+ stdlib).
 
 Run with:
     python -I -S -B -m unittest discover -s swarm -p "test_*.py" -v
@@ -8,6 +8,7 @@ Run with:
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import http.server
 import json
@@ -257,7 +258,7 @@ def _basic_config(base_url: str, *, openai_websocket: bool = True, extra_profile
     if extra_profiles:
         profiles.extend(extra_profiles)
     return {
-        "version": "2.0.1",
+        "version": "2.0.2",
         "default_profile": "default",
         "default_runtime": "native",
         "default_workspace_mode": "inherit",
@@ -447,7 +448,7 @@ class TestMcpProtocolAndStdio(unittest.TestCase):
             self.assertEqual(proc.returncode, 0)
             by_id = {r["id"]: r for r in replies}
             init_res = by_id[1]["result"]
-            self.assertEqual(init_res["serverInfo"], {"name": "phuket-swarm", "version": "2.0.1"})
+            self.assertEqual(init_res["serverInfo"], {"name": "phuket-swarm", "version": "2.0.2"})
             self.assertIn("watch_command", init_res["instructions"])
             self.assertNotIn("sk-test-secret", json.dumps(init_res))
 
@@ -1415,6 +1416,1064 @@ class TestExternalCliConfigInjection(unittest.TestCase):
                 self.assertEqual(default_model_plugin["config"]["reasoningEffort"], "persistent")
         finally:
             srv.close()
+
+
+class _LocalFilesAndResponsesServer:
+    """Minimal HTTP server supporting multipart /v1/files, DELETE /v1/files/<id>, and /v1/responses."""
+
+    def __init__(self, *, responses_handler=None, files_handler=None) -> None:
+        self.responses_handler = responses_handler
+        self.files_handler = files_handler
+        self.requests: list[dict[str, Any]] = []
+        self.uploaded_files: dict[str, dict[str, Any]] = {}
+        self.deleted_ids: list[str] = []
+        self._counter = 0
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _read_body(self) -> bytes:
+                n = int(self.headers.get("Content-Length") or "0")
+                return self.rfile.read(n) if n > 0 else b""
+
+            def _send(self, status: int, ctype: str, body: bytes) -> None:
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                raw = self._read_body()
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                parent.requests.append({"method": "POST", "path": self.path, "headers": hdrs, "raw": raw})
+                if self.path == "/v1/files":
+                    if parent.files_handler is not None:
+                        st, ct, out = parent.files_handler("POST", self.path, hdrs, raw)
+                        self._send(st, ct, out)
+                        return
+                    parent._counter += 1
+                    fid = f"file-test{parent._counter:04d}"
+                    parent.uploaded_files[fid] = {"headers": hdrs, "raw": raw}
+                    payload = json.dumps({"id": fid, "object": "file", "purpose": "user_data", "bytes": len(raw)}).encode("utf-8")
+                    self._send(200, "application/json", payload)
+                    return
+                if parent.responses_handler is not None:
+                    body_obj = json.loads(raw.decode("utf-8")) if raw else {}
+                    st, ct, out = parent.responses_handler(self.path, body_obj, hdrs)
+                    self._send(st, ct, out)
+                    return
+                self._send(404, "text/plain", b"not found")
+
+            def do_DELETE(self) -> None:
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                parent.requests.append({"method": "DELETE", "path": self.path, "headers": hdrs, "raw": b""})
+                if self.path.startswith("/v1/files/"):
+                    fid = self.path.split("/v1/files/", 1)[1]
+                    if parent.files_handler is not None:
+                        st, ct, out = parent.files_handler("DELETE", self.path, hdrs, b"")
+                        self._send(st, ct, out)
+                        return
+                    parent.deleted_ids.append(fid)
+                    payload = json.dumps({"id": fid, "object": "file", "deleted": True}).encode("utf-8")
+                    self._send(200, "application/json", payload)
+                    return
+                self._send(404, "text/plain", b"not found")
+
+        self._srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self._srv.server_address[1]
+        self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/v1"
+
+    def close(self) -> None:
+        self._srv.shutdown()
+        self._srv.server_close()
+        self._thread.join(timeout=2)
+
+
+def _generate_synthetic_test_video(ffmpeg_exe: str, out_path: Path, *, with_audio: bool, duration: float = 2.0) -> None:
+    """Create a tiny 320x180 10fps MP4 (left half red, right half blue) with optional 440Hz AAC audio."""
+    argv = [
+        ffmpeg_exe,
+        "-v",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"color=c=red:s=160x180:r=10:d={duration}",
+        "-f",
+        "lavfi",
+        "-i",
+        f"color=c=blue:s=160x180:r=10:d={duration}",
+    ]
+    if with_audio:
+        argv.extend(["-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=16000:duration={duration}"])
+        argv.extend(
+            [
+                "-filter_complex",
+                "[0:v][1:v]hstack=inputs=2[v]",
+                "-map",
+                "[v]",
+                "-map",
+                "2:a",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "64k",
+                "-shortest",
+                str(out_path),
+            ]
+        )
+    else:
+        argv.extend(
+            [
+                "-filter_complex",
+                "[0:v][1:v]hstack=inputs=2[v]",
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-an",
+                str(out_path),
+            ]
+        )
+    res = subprocess.run(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"Failed to synthesize video: {res.stderr.decode('utf-8', errors='replace')}")
+
+
+class TestNativeMediaAudioAndVideo(unittest.TestCase):
+    def test_ffmpeg_discovery_probe_decode_crop_before_scale_and_compat(self) -> None:
+        with self.assertRaises(ValueError):
+            engine._find_media_binary("not-a-tool")
+
+        ffmpeg_exe = engine._find_media_binary("ffmpeg")
+        ffprobe_exe = engine._find_media_binary("ffprobe")
+        if not ffmpeg_exe or not ffprobe_exe:
+            self.skipTest("Local ffmpeg/ffprobe not installed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            # Test PHUKET_FFMPEG_DIR override discovery
+            fake_dir = root / "custom_ff" / "bin"
+            fake_dir.mkdir(parents=True)
+            exe_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+            fake_bin = fake_dir / exe_name
+            fake_bin.write_bytes(b"stub")
+            if os.name != "nt":
+                fake_bin.chmod(0o755)
+            prev_env = os.environ.get("PHUKET_FFMPEG_DIR")
+            try:
+                os.environ["PHUKET_FFMPEG_DIR"] = str(root / "custom_ff")
+                self.assertEqual(Path(engine._find_media_binary("ffmpeg") or "").resolve(), fake_bin.resolve())
+            finally:
+                if prev_env is None:
+                    os.environ.pop("PHUKET_FFMPEG_DIR", None)
+                else:
+                    os.environ["PHUKET_FFMPEG_DIR"] = prev_env
+
+            av_mp4 = root / "av.mp4"
+            silent_mp4 = root / "silent.mp4"
+            _generate_synthetic_test_video(ffmpeg_exe, av_mp4, with_audio=True, duration=2.0)
+            _generate_synthetic_test_video(ffmpeg_exe, silent_mp4, with_audio=False, duration=1.5)
+
+            meta_av = engine._probe_video_metadata(av_mp4)
+            self.assertEqual(set(meta_av.keys()), {"duration_seconds", "width", "height", "has_audio", "source_fps"})
+            self.assertGreater(meta_av["duration_seconds"], 1.5)
+            self.assertEqual(meta_av["width"], 320)
+            self.assertEqual(meta_av["height"], 180)
+            self.assertTrue(meta_av["has_audio"])
+            self.assertAlmostEqual(meta_av["source_fps"], 10.0, delta=0.5)
+
+            meta_silent = engine._probe_video_metadata(silent_mp4)
+            self.assertFalse(meta_silent["has_audio"])
+
+            # Verify crop=w:h:x:y is applied BEFORE scale=w:h in argv and outputs exact requested size
+            captured_argvs: list[list[str]] = []
+            orig_run = engine._run_media_subprocess
+
+            def spy_run(argv: list[str], *, timeout: int):
+                captured_argvs.append(list(argv))
+                return orig_run(argv, timeout=timeout)
+
+            engine._run_media_subprocess = spy_run
+            try:
+                media = engine._decode_video_read_slice(
+                    av_mp4,
+                    meta_av,
+                    {
+                        "start_seconds": 0.0,
+                        "end_seconds": 1.2,
+                        "modalities": ["frames", "audio"],
+                        "frames": {
+                            "fps": 2.0,
+                            "crop": {"x": 160, "y": 10, "width": 200, "height": 120},  # x+w > 320 -> safely clamped to 160!
+                            "size": {"width": 64, "height": 36},
+                        },
+                    },
+                )
+            finally:
+                engine._run_media_subprocess = orig_run
+
+            vf_args = [argv[argv.index("-vf") + 1] for argv in captured_argvs if "-vf" in argv]
+            self.assertTrue(vf_args, msg=captured_argvs)
+            vf = vf_args[0]
+            self.assertIn("crop=160:120:160:10", vf)
+            self.assertIn("scale=64:36", vf)
+            self.assertLess(vf.index("crop="), vf.index("scale="))
+
+            self.assertIn("frames", media)
+            self.assertGreaterEqual(len(media["frames"]), 1)
+            prev_ts = -1.0
+            for fr in media["frames"]:
+                ts = fr["timestamp_seconds"]
+                self.assertGreaterEqual(ts, 0.0)
+                self.assertLess(ts, min(1.2, meta_av["duration_seconds"]))
+                self.assertGreater(ts, prev_ts)
+                prev_ts = ts
+                self.assertTrue(fr["image_url"].startswith("data:image/jpeg;base64,"))
+
+            # Verify decoded JPEG frame actually has 64x36 dimensions
+            first_jpg = root / "first.jpg"
+            first_jpg.write_bytes(base64.b64decode(media["frames"][0]["image_url"].split(",", 1)[1]))
+            rc_j, out_j, _ = engine._run_media_subprocess(
+                [ffprobe_exe, "-v", "error", "-print_format", "json", "-show_streams", str(first_jpg)],
+                timeout=15,
+            )
+            self.assertEqual(rc_j, 0)
+            st_j = json.loads(out_j.decode("utf-8"))["streams"][0]
+            self.assertEqual((st_j["width"], st_j["height"]), (64, 36))
+
+            # Verify audio WAV output
+            self.assertIn("audio", media)
+            self.assertEqual(media["audio"]["start_seconds"], 0.0)
+            self.assertTrue(media["audio"]["audio_url"].startswith("data:audio/wav;base64,"))
+
+            # Verify WAV -> M4A fallback when WAV exceeds MAX_VIDEO_WAV_BYTES
+            orig_wav_cap = engine.MAX_VIDEO_WAV_BYTES
+            engine.MAX_VIDEO_WAV_BYTES = 100
+            try:
+                media_m4a = engine._decode_video_read_slice(
+                    av_mp4,
+                    meta_av,
+                    {"start_seconds": 0.0, "end_seconds": 0.5, "modalities": ["audio"]},
+                )
+                self.assertIn("audio", media_m4a)
+                self.assertTrue(media_m4a["audio"]["audio_url"].startswith("data:audio/mp4;base64,"))
+            finally:
+                engine.MAX_VIDEO_WAV_BYTES = orig_wav_cap
+
+            # Verify silent video omits audio
+            media_silent = engine._decode_video_read_slice(
+                silent_mp4,
+                meta_silent,
+                {"start_seconds": 0.0, "end_seconds": 1.0, "modalities": ["frames", "audio"], "frames": {"fps": 1.0}},
+            )
+            self.assertIn("frames", media_silent)
+            self.assertNotIn("audio", media_silent)
+
+            # Verify slice < 12.5ms omits audio
+            media_tiny = engine._decode_video_read_slice(
+                av_mp4,
+                meta_av,
+                {"start_seconds": 0.0, "end_seconds": 0.010, "modalities": ["frames", "audio"], "frames": {"fps": 1.0}},
+            )
+            self.assertIn("frames", media_tiny)
+            self.assertNotIn("audio", media_tiny)
+
+            # Verify compat extraction (keyframes <= 8 + audio track when has_audio=True)
+            compat_av = engine._extract_video_compat_parts(av_mp4, meta_av)
+            imgs_av = [p for p in compat_av if p.get("type") == "input_image"]
+            auds_av = [p for p in compat_av if p.get("type") == "input_audio"]
+            self.assertGreaterEqual(len(imgs_av), 1)
+            self.assertLessEqual(len(imgs_av), 8)
+            self.assertEqual(len(auds_av), 1)
+
+            compat_silent = engine._extract_video_compat_parts(silent_mp4, meta_silent)
+            self.assertFalse(any(p.get("type") == "input_audio" for p in compat_silent))
+
+    def test_attach_media_audio_video_image_uploads_and_security(self) -> None:
+        secret_key = "sk-media-files-secret-9988776655"
+        srv = _LocalFilesAndResponsesServer()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ws = root / "ws"
+                ws.mkdir()
+                outside = root / "outside.mp3"
+                outside.write_bytes(b"ID3outside")
+
+                # Prepare workspace media files
+                img_file = ws / "pic.png"
+                img_file.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+                mp3_file = ws / "tone.mp3"
+                mp3_file.write_bytes(b"ID3" + b"\x11" * 64)
+                pcm_file = ws / "raw.pcm"
+                pcm_file.write_bytes(b"\x00\x01" * 160)
+                vid_file = ws / "clip.mp4"
+                ffmpeg_exe = engine._find_media_binary("ffmpeg")
+                if ffmpeg_exe:
+                    _generate_synthetic_test_video(ffmpeg_exe, vid_file, with_audio=True, duration=1.5)
+                else:
+                    vid_file.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
+
+                executor = engine.WorkspaceToolExecutor(
+                    cwd=str(ws),
+                    mode="readonly",  # attach_media must work even in readonly mode!
+                    logger=lambda _: None,
+                    redactor=engine.Redactor(extra_keys=[secret_key]),
+                    state_dir=root / "state",
+                    config_path=root / "swarm.json",
+                )
+                session = engine.SwarmSession(
+                    session_id="s1",
+                    swarm_id="sw1",
+                    member="m1",
+                    cwd=str(ws),
+                    mode="readonly",
+                    reasoning_effort="max",
+                    model="gpt-6.3-astra",
+                    profile="default",
+                    protocol="openai-responses",
+                )
+
+                # Image inline
+                res_img, blk_img = executor.attach_media("pic.png", session=session)
+                self.assertTrue(res_img["ok"])
+                self.assertEqual(blk_img[0]["type"], "input_image")
+                self.assertTrue(blk_img[0]["image_url"].startswith("data:image/png;base64,"))
+
+                # Audio inline MP3
+                res_mp3, blk_mp3 = executor.attach_media("tone.mp3", session=session)
+                self.assertTrue(res_mp3["ok"])
+                self.assertEqual(blk_mp3[0]["type"], "input_audio")
+                self.assertTrue(blk_mp3[0]["audio_url"].startswith("data:audio/mpeg;base64,"))
+                self.assertNotIn("format", blk_mp3[0])
+
+                # Raw PCM with sample_rate format
+                res_pcm, blk_pcm = executor.attach_media("raw.pcm", sample_rate=24000, session=session)
+                self.assertTrue(res_pcm["ok"])
+                self.assertEqual(blk_pcm[0]["format"], {"type": "audio/pcm", "sample_rate": 24000})
+                self.assertTrue(blk_pcm[0]["audio_url"].startswith("data:audio/pcm;base64,"))
+
+                # Transcodable audio (.flac -> MP3/WAV via local ffmpeg)
+                if ffmpeg_exe:
+                    flac_file = ws / "tone.flac"
+                    rc_fl, _, _ = engine._run_media_subprocess(
+                        [
+                            ffmpeg_exe,
+                            "-v",
+                            "error",
+                            "-y",
+                            "-f",
+                            "lavfi",
+                            "-i",
+                            "sine=frequency=440:sample_rate=16000:duration=0.4",
+                            "-c:a",
+                            "flac",
+                            str(flac_file),
+                        ],
+                        timeout=20,
+                    )
+                    self.assertEqual(rc_fl, 0)
+                    res_flac, blk_flac = executor.attach_media("tone.flac", session=session)
+                    self.assertTrue(res_flac["ok"])
+                    self.assertEqual(blk_flac[0]["type"], "input_audio")
+                    self.assertTrue(
+                        blk_flac[0]["audio_url"].startswith(("data:audio/mpeg;base64,", "data:audio/wav;base64,"))
+                    )
+
+                # Audio server upload via POST /v1/files
+                res_srv_aud, blk_srv_aud = executor.attach_media(
+                    "tone.mp3",
+                    execution="server",
+                    session=session,
+                    base_url=srv.base_url,
+                    api_key=secret_key,
+                )
+                self.assertTrue(res_srv_aud["ok"])
+                fid_aud = res_srv_aud["file_id"]
+                self.assertEqual(blk_srv_aud, [{"type": "input_audio", "file_id": fid_aud}])
+                self.assertIn(fid_aud, session.uploaded_file_ids)
+                uploaded_raw = srv.uploaded_files[fid_aud]["raw"]
+                self.assertIn(b'name="purpose"\r\n\r\nuser_data', uploaded_raw)
+                self.assertIn(b'filename="tone.mp3"', uploaded_raw)
+                self.assertEqual(srv.uploaded_files[fid_aud]["headers"].get("authorization"), f"Bearer {secret_key}")
+
+                # DELETE /v1/files/<id>
+                del_res = engine.delete_openai_file(fid_aud, base_url=srv.base_url, api_key=secret_key)
+                self.assertTrue(del_res.get("deleted"))
+                self.assertIn(fid_aud, srv.deleted_ids)
+
+                # Inline audio size cap enforcement
+                orig_cap = engine.MAX_INLINE_MEDIA_DATA_URL_CHARS
+                engine.MAX_INLINE_MEDIA_DATA_URL_CHARS = 50
+                try:
+                    with self.assertRaises(ValueError):
+                        executor.attach_media("tone.mp3", session=session)
+                finally:
+                    engine.MAX_INLINE_MEDIA_DATA_URL_CHARS = orig_cap
+
+                # Path traversal rejection & non-Responses protocol error
+                with self.assertRaises(PermissionError):
+                    executor.attach_media("../outside.mp3", session=session)
+                out_exec_err = json.loads(executor.execute("attach_media", json.dumps({"path": "../outside.mp3"})))
+                self.assertIn("error", out_exec_err)
+
+                res_proto, blk_proto = executor.attach_media("tone.mp3", protocol="anthropic-messages", session=session)
+                self.assertIn("error", res_proto)
+                self.assertIn("openai-responses", res_proto["error"])
+                self.assertEqual(blk_proto, [])
+
+                # Symlink rejection (best-effort on Windows if developer symlink privileges allow creating one)
+                sym_path = ws / "sym_tone.mp3"
+                try:
+                    sym_path.symlink_to(mp3_file)
+                except OSError:
+                    sym_path = None
+                if sym_path is not None and sym_path.is_symlink():
+                    with self.assertRaises(ValueError):
+                        executor.attach_media("sym_tone.mp3", session=session)
+
+                # Video server upload + mixed-mode guard (server -> client rejected)
+                res_vid_srv, blk_vid_srv = executor.attach_media(
+                    "clip.mp4",
+                    execution="server",
+                    session=session,
+                    base_url=srv.base_url,
+                    api_key=secret_key,
+                )
+                self.assertTrue(res_vid_srv["ok"])
+                self.assertEqual(session.video_execution, "server")
+                self.assertEqual(blk_vid_srv[0]["type"], "input_video_reference")
+                self.assertEqual(blk_vid_srv[0]["execution"], "server")
+                self.assertEqual(blk_vid_srv[0]["file_id"], res_vid_srv["file_id"])
+
+                res_mix, blk_mix = executor.attach_media("clip.mp4", execution="client", session=session)
+                self.assertIn("error", res_mix)
+                self.assertIn("mix", res_mix["error"].lower())
+                self.assertEqual(blk_mix, [])
+
+                # Video client + mixed-mode guard (client -> server rejected) + compat mode
+                session2 = engine.SwarmSession(
+                    session_id="s2",
+                    swarm_id="sw1",
+                    member="m2",
+                    cwd=str(ws),
+                    mode="readonly",
+                    reasoning_effort="max",
+                    model="gpt-6.3-astra",
+                    profile="default",
+                    protocol="openai-responses",
+                )
+                if ffmpeg_exe and engine._find_media_binary("ffprobe"):
+                    res_vid_cli, blk_vid_cli = executor.attach_media("clip.mp4", execution="client", session=session2)
+                    self.assertTrue(res_vid_cli["ok"])
+                    self.assertEqual(session2.video_execution, "client")
+                    vid_id = res_vid_cli["video_id"]
+                    self.assertIn(vid_id, session2.video_registry)
+                    self.assertEqual(blk_vid_cli, [{"type": "input_video_reference", "execution": "client", "video_id": vid_id}])
+
+                    res_mix2, _ = executor.attach_media(
+                        "clip.mp4", execution="server", session=session2, base_url=srv.base_url, api_key=secret_key
+                    )
+                    self.assertIn("error", res_mix2)
+
+                    res_compat, blk_compat = executor.attach_media("clip.mp4", execution="compat", session=session2)
+                    self.assertTrue(res_compat["ok"])
+                    self.assertEqual(res_compat["execution"], "compat")
+                    self.assertTrue(any(b.get("type") == "input_image" for b in blk_compat))
+                    self.assertTrue(any(b.get("type") == "input_audio" for b in blk_compat))
+
+                # Secret-redacted Files API error handling & echo guard
+                srv_err = _LocalFilesAndResponsesServer(
+                    files_handler=lambda m, p, h, r: (
+                        (400, "application/json", json.dumps({"error": {"code": secret_key, "message": secret_key}}).encode("utf-8"))
+                        if b"err" in r
+                        else (200, "application/json", json.dumps({"id": "file-1", "echo": secret_key}).encode("utf-8"))
+                    )
+                )
+                try:
+                    err_f = ws / "err.mp3"
+                    err_f.write_bytes(b"err-payload")
+                    with self.assertRaises(RuntimeError) as ctx1:
+                        engine.upload_openai_file(err_f, base_url=srv_err.base_url, api_key=secret_key)
+                    self.assertNotIn(secret_key, str(ctx1.exception))
+
+                    ok_f = ws / "ok.mp3"
+                    ok_f.write_bytes(b"clean-payload")
+                    with self.assertRaises(RuntimeError) as ctx2:
+                        engine.upload_openai_file(ok_f, base_url=srv_err.base_url, api_key=secret_key)
+                    self.assertIn("echoed", str(ctx2.exception).lower())
+                    self.assertNotIn(secret_key, str(ctx2.exception))
+                finally:
+                    srv_err.close()
+        finally:
+            srv.close()
+
+    def test_native_worker_video_metadata_and_read_roundtrip(self) -> None:
+        ffmpeg_exe = engine._find_media_binary("ffmpeg")
+        ffprobe_exe = engine._find_media_binary("ffprobe")
+        if not ffmpeg_exe or not ffprobe_exe:
+            self.skipTest("Local ffmpeg/ffprobe not installed")
+
+        seen_reqs: list[dict[str, Any]] = []
+        state = {"step": 0, "video_id": None}
+
+        def handler(req: dict[str, Any], _headers: dict[str, str]) -> list[dict[str, Any]]:
+            seen_reqs.append(req)
+            state["step"] += 1
+            s = state["step"]
+            if s == 1:
+                return [
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_v1",
+                            "status": "completed",
+                            "output": [
+                                {
+                                    "type": "function_call",
+                                    "call_id": "call_attach_1",
+                                    "name": "attach_media",
+                                    "arguments": json.dumps({"path": "clip.mp4", "execution": "client", "note": "demo clip"}),
+                                }
+                            ],
+                            "usage": {"input_tokens": 100, "output_tokens": 20},
+                        },
+                    }
+                ]
+            if s == 2:
+                # Extract video_id from input_video_reference in user content
+                for item in req.get("input", []):
+                    if item.get("role") == "user" and isinstance(item.get("content"), list):
+                        for b in item["content"]:
+                            if isinstance(b, dict) and b.get("type") == "input_video_reference":
+                                state["video_id"] = b.get("video_id")
+                return [
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_v2",
+                            "status": "completed",
+                            "output": [
+                                {
+                                    "type": "video_metadata_call",
+                                    "id": "vm_item_1",
+                                    "call_id": "call_vmeta_1",
+                                    "execution": "client",
+                                    "video_id": state["video_id"],
+                                }
+                            ],
+                            "usage": {"input_tokens": 120, "output_tokens": 15},
+                        },
+                    }
+                ]
+            if s in (3, 4, 5):
+                # 3 distinct video_read_call slices -> must NOT trigger NO_PROGRESS_ROUNDS!
+                ranges = {3: (0.0, 0.8), 4: (0.8, 1.5), 5: (1.5, 2.0)}
+                st_s, en_s = ranges[s]
+                return [
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": f"resp_v{s}",
+                            "status": "completed",
+                            "output": [
+                                {
+                                    "type": "video_read_call",
+                                    "id": f"vr_item_{s}",
+                                    "call_id": f"call_vread_{s}",
+                                    "execution": "client",
+                                    "status": "completed",
+                                    "video_id": state["video_id"],
+                                    "start_seconds": st_s,
+                                    "end_seconds": en_s,
+                                    "modalities": ["frames", "audio"],
+                                    "frames": {
+                                        "fps": 2.0,
+                                        "crop": {"x": 160, "y": 0, "width": 160, "height": 180},
+                                        "size": {"width": 64, "height": 36},
+                                    },
+                                }
+                            ],
+                            "usage": {"input_tokens": 200, "output_tokens": 20},
+                        },
+                    }
+                ]
+            return [
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_v6",
+                        "status": "completed",
+                        "output": [
+                            {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "Video inspected: 320x180, red/blue split, 440Hz tone."}],
+                            }
+                        ],
+                        "usage": {"input_tokens": 240, "output_tokens": 25},
+                    },
+                }
+            ]
+
+        srv = LocalResponsesWsServer(handler=handler)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ws = root / "ws"
+                ws.mkdir()
+                _generate_synthetic_test_video(ffmpeg_exe, ws / "clip.mp4", with_audio=True, duration=2.0)
+
+                state_dir = root / "state"
+                cfg_path = _write_swarm_config(root / "swarm.json", _basic_config(srv.base_url, openai_websocket=True))
+                rt = engine.SwarmRuntime(state_dir=state_dir, config_path=cfg_path)
+                try:
+                    sid = "video-rt"
+                    rt.add_members(
+                        swarm_id=sid,
+                        caller="coordinator",
+                        name="vid-worker",
+                        brief="Inspect clip.mp4",
+                        runtime="native",
+                        cwd=str(ws),
+                    )
+                    store = rt.store(sid)
+                    ok = _wait_until(lambda: store.get_roster().get("vid-worker", {}).get("state") == "waiting", timeout=20.0)
+                    self.assertTrue(ok, msg=f"Roster: {store.get_roster()}")
+
+                    # Verify step 2 request included video_read tool exactly once + user input_video_reference
+                    self.assertGreaterEqual(len(seen_reqs), 6)
+                    vtools_step2 = [t for t in seen_reqs[1].get("tools", []) if t.get("type") == "video_read"]
+                    self.assertEqual(vtools_step2, [{"type": "video_read", "execution": "client"}])
+                    self.assertIsNotNone(state["video_id"])
+
+                    # Step 3 request over WS delta continuation should contain video_metadata_call_output
+                    req3_inputs = seen_reqs[2].get("input", [])
+                    meta_outs = [i for i in req3_inputs if i.get("type") == "video_metadata_call_output"]
+                    self.assertEqual(len(meta_outs), 1, msg=req3_inputs)
+                    self.assertEqual(meta_outs[0]["call_id"], "call_vmeta_1")
+                    self.assertEqual(meta_outs[0]["execution"], "client")
+                    self.assertEqual(meta_outs[0]["output"]["width"], 320)
+                    self.assertEqual(meta_outs[0]["output"]["height"], 180)
+                    self.assertTrue(meta_outs[0]["output"]["has_audio"])
+
+                    # Step 4 request should contain video_read_call_output with frames + WAV audio
+                    req4_inputs = seen_reqs[3].get("input", [])
+                    read_outs = [i for i in req4_inputs if i.get("type") == "video_read_call_output"]
+                    self.assertEqual(len(read_outs), 1)
+                    self.assertEqual(read_outs[0]["call_id"], "call_vread_3")
+                    self.assertEqual(read_outs[0]["status"], "completed")
+                    self.assertGreaterEqual(len(read_outs[0]["output"]["frames"]), 1)
+                    self.assertTrue(read_outs[0]["output"]["audio"]["audio_url"].startswith("data:audio/wav;base64,"))
+
+                    # Final board delivery posted cleanly
+                    msgs = store.read_board(since=0)["messages"]
+                    self.assertTrue(
+                        any(m["sender"] == "vid-worker" and "320x180" in m["text"] for m in msgs),
+                        msg=msgs,
+                    )
+
+                    # Session persistence check
+                    saved = store.load_session("vid-worker")
+                    self.assertIsNotNone(saved)
+                    assert saved is not None
+                    self.assertEqual(saved.video_execution, "client")
+                    self.assertIn(state["video_id"], saved.video_registry)
+                finally:
+                    rt.shutdown()
+        finally:
+            srv.close()
+
+    def test_native_worker_auto_video_fallback_and_audio_route_rotation(self) -> None:
+        ffmpeg_exe = engine._find_media_binary("ffmpeg")
+        ffprobe_exe = engine._find_media_binary("ffprobe")
+        if not ffmpeg_exe or not ffprobe_exe:
+            self.skipTest("Local ffmpeg/ffprobe not installed")
+
+        # Part A: auto video -> HTTP 400 Unsupported tool type: video_read -> auto-compat -> SSE Audio unsupported -> rotate key -> OK!
+        seen_calls: list[tuple[dict[str, Any], dict[str, str]]] = []
+        phase = {"n": 0}
+
+        def http_handler(_path: str, req_obj: dict[str, Any], headers: dict[str, str]):
+            seen_calls.append((req_obj, headers))
+            phase["n"] += 1
+            n = phase["n"]
+            if n == 1:
+                ev = {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "r1",
+                        "status": "completed",
+                        "output": [
+                            {
+                                "type": "function_call",
+                                "call_id": "call_auto_vid",
+                                "name": "attach_media",
+                                "arguments": json.dumps({"path": "clip.mp4", "execution": "auto"}),
+                            }
+                        ],
+                        "usage": {"input_tokens": 50, "output_tokens": 10},
+                    },
+                }
+                return 200, "text/event-stream", f"event: response.completed\ndata: {json.dumps(ev)}\n\n".encode("utf-8")
+            if n == 2:
+                # Reject native video_read just like Pro 500 Codex OAuth relay
+                err = {"error": {"message": "Unsupported tool type: video_read", "type": "invalid_request_error"}}
+                return 400, "application/json", json.dumps(err).encode("utf-8")
+            if n == 3:
+                # Reject audio on this sticky route via SSE response.failed
+                fail_ev = {
+                    "type": "response.failed",
+                    "response": {
+                        "id": "r3",
+                        "status": "failed",
+                        "error": {"code": "invalid_value", "message": "Audio input is not supported by this model."},
+                    },
+                }
+                return 200, "text/event-stream", f"event: response.failed\ndata: {json.dumps(fail_ev)}\n\n".encode("utf-8")
+            ok_ev = {
+                "type": "response.completed",
+                "response": {
+                    "id": "r4",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "Fallback compat frames + rotated audio route succeeded."}],
+                        }
+                    ],
+                    "usage": {"input_tokens": 120, "output_tokens": 18},
+                },
+            }
+            return 200, "text/event-stream", f"event: response.completed\ndata: {json.dumps(ok_ev)}\n\n".encode("utf-8")
+
+        srv = LocalResponsesWsServer(handler=lambda r, h: [], reject_ws_status=404, http_handler=http_handler)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ws = root / "ws"
+                ws.mkdir()
+                _generate_synthetic_test_video(ffmpeg_exe, ws / "clip.mp4", with_audio=True, duration=1.5)
+                state_dir = root / "state"
+                cfg_path = _write_swarm_config(root / "swarm.json", _basic_config(srv.base_url, openai_websocket=False))
+                rt = engine.SwarmRuntime(state_dir=state_dir, config_path=cfg_path)
+                try:
+                    rt.add_members(
+                        swarm_id="fallback-sw",
+                        caller="coordinator",
+                        name="auto-worker",
+                        brief="Inspect clip.mp4 with auto mode",
+                        runtime="native",
+                        cwd=str(ws),
+                    )
+                    store = rt.store("fallback-sw")
+                    ok = _wait_until(lambda: store.get_roster().get("auto-worker", {}).get("state") == "waiting", timeout=20.0)
+                    self.assertTrue(ok, msg=f"Roster: {store.get_roster()}")
+                    self.assertEqual(len(seen_calls), 4)
+
+                    # Call 2 had video_read + input_video_reference
+                    req2 = seen_calls[1][0]
+                    self.assertTrue(any(t.get("type") == "video_read" for t in req2.get("tools", [])))
+
+                    # Call 3 omitted video_read and converted input_video_reference -> input_image + input_audio
+                    req3, hdr3 = seen_calls[2]
+                    self.assertFalse(any(t.get("type") == "video_read" for t in req3.get("tools", [])))
+                    user_blocks_3 = [
+                        b
+                        for item in req3.get("input", [])
+                        if item.get("role") == "user" and isinstance(item.get("content"), list)
+                        for b in item["content"]
+                        if isinstance(b, dict)
+                    ]
+                    self.assertFalse(any(b.get("type") == "input_video_reference" for b in user_blocks_3))
+                    self.assertTrue(any(b.get("type") == "input_image" for b in user_blocks_3))
+                    self.assertTrue(any(b.get("type") == "input_audio" for b in user_blocks_3))
+
+                    # Call 4 rotated prompt_cache_key & session_id header after AudioUnsupportedRouteError
+                    req4, hdr4 = seen_calls[3]
+                    self.assertNotEqual(req3.get("prompt_cache_key"), req4.get("prompt_cache_key"))
+                    self.assertNotEqual(hdr3.get("session_id"), hdr4.get("session_id"))
+
+                    saved = store.load_session("auto-worker")
+                    self.assertIsNotNone(saved)
+                    assert saved is not None
+                    self.assertTrue(saved.video_read_fallback)
+                finally:
+                    rt.shutdown()
+        finally:
+            srv.close()
+
+        # Part B: explicit execution="client" must NOT silently fall back on Unsupported tool type: video_read
+        explicit_calls = {"n": 0}
+
+        def explicit_http_handler(_path: str, _req_obj: dict[str, Any], _headers: dict[str, str]):
+            explicit_calls["n"] += 1
+            if explicit_calls["n"] == 1:
+                ev = {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "re1",
+                        "status": "completed",
+                        "output": [
+                            {
+                                "type": "function_call",
+                                "call_id": "call_explicit_vid",
+                                "name": "attach_media",
+                                "arguments": json.dumps({"path": "clip.mp4", "execution": "client"}),
+                            }
+                        ],
+                        "usage": {"input_tokens": 50, "output_tokens": 10},
+                    },
+                }
+                return 200, "text/event-stream", f"event: response.completed\ndata: {json.dumps(ev)}\n\n".encode("utf-8")
+            err = {"error": {"message": "Unsupported tool type: video_read", "type": "invalid_request_error"}}
+            return 400, "application/json", json.dumps(err).encode("utf-8")
+
+        srv2 = LocalResponsesWsServer(handler=lambda r, h: [], reject_ws_status=404, http_handler=explicit_http_handler)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ws = root / "ws"
+                ws.mkdir()
+                _generate_synthetic_test_video(ffmpeg_exe, ws / "clip.mp4", with_audio=False, duration=1.0)
+                cfg_path = _write_swarm_config(root / "swarm.json", _basic_config(srv2.base_url, openai_websocket=False))
+                rt = engine.SwarmRuntime(state_dir=root / "state", config_path=cfg_path)
+                try:
+                    rt.add_members(
+                        swarm_id="explicit-sw",
+                        caller="coordinator",
+                        name="strict-worker",
+                        brief="Inspect clip.mp4 strictly in client mode",
+                        runtime="native",
+                        cwd=str(ws),
+                    )
+                    store = rt.store("explicit-sw")
+                    ok = _wait_until(lambda: store.get_roster().get("strict-worker", {}).get("state") == "stopped", timeout=15.0)
+                    self.assertTrue(ok, msg=f"Roster: {store.get_roster()}")
+                    err_txt = store.get_roster()["strict-worker"].get("error") or ""
+                    self.assertIn("video_read", err_txt)
+                    self.assertIn("execution='client'", err_txt)
+                finally:
+                    rt.shutdown()
+        finally:
+            srv2.close()
+
+    def test_pipeline_safety_ws_replay_compaction_tokens_and_protocol_filter(self) -> None:
+        # 1. _WsOutputReplay with video_metadata_call & video_read_call
+        vm_call = {"type": "video_metadata_call", "id": "vm1", "call_id": "c_vm1", "execution": "client", "video_id": "vid_1"}
+        vr_call = {
+            "type": "video_read_call",
+            "id": "vr1",
+            "call_id": "c_vr1",
+            "execution": "client",
+            "status": "completed",
+            "video_id": "vid_1",
+            "start_seconds": 0.0,
+            "end_seconds": 1.0,
+            "modalities": ["frames"],
+            "frames": {"fps": 1.0},
+        }
+        replay = engine._WsOutputReplay({"output": [vm_call, vr_call]})
+        vm_out = {"type": "video_metadata_call_output", "call_id": "c_vm1", "execution": "client", "output": {"duration_seconds": 2.0}}
+        vr_out = {"type": "video_read_call_output", "call_id": "c_vr1", "execution": "client", "status": "completed", "output": {"frames": []}}
+        delta = replay.new_inputs([vm_call, vm_out, vr_call, vr_out])
+        self.assertEqual(delta, [vm_out, vr_out])
+
+        # Modified call with matching call_id forces full replay (returns None)
+        mutated_vr = {**vr_call, "end_seconds": 2.0}
+        self.assertIsNone(replay.new_inputs([mutated_vr, vr_out]))
+
+        # 2. _atomic_groups & _strip_unpaired_calls
+        history = [
+            {"role": "user", "content": "check video"},
+            {"type": "reasoning", "summary": [], "encrypted_content": "enc"},
+            vm_call,
+            vm_out,
+            vr_call,
+            vr_out,
+            {"type": "video_read_call", "id": "vr_orphan", "call_id": "c_orphan", "execution": "client", "status": "completed", "start_seconds": 1.0, "end_seconds": 2.0, "modalities": ["frames"]},
+            {"type": "video_metadata_call_output", "call_id": "c_orphan_out", "execution": "client", "output": "err"},
+        ]
+        groups = engine._atomic_groups(history[:6])
+        self.assertEqual(len(groups), 3)  # [user], [reasoning, vm_call, vm_out], [vr_call, vr_out]
+        self.assertEqual(len(groups[1]), 3)
+        self.assertEqual(len(groups[2]), 2)
+
+        cleaned = engine._strip_unpaired_calls(history)
+        cleaned_cids = [i.get("call_id") for i in cleaned if i.get("call_id")]
+        self.assertEqual(cleaned_cids, ["c_vm1", "c_vm1", "c_vr1", "c_vr1"])
+
+        # 3. estimate_item_tokens must NOT explode on large base64 payloads
+        big_b64 = "A" * 400_000  # ~300 KB decoded -> would be ~125,000 text tokens naively!
+        audio_item = {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "listen"},
+                {"type": "input_audio", "audio_url": f"data:audio/mpeg;base64,{big_b64}"},
+            ],
+        }
+        img_item = {
+            "role": "user",
+            "content": [
+                {"type": "input_image", "image_url": f"data:image/jpeg;base64,{big_b64}"},
+                {"type": "input_video_reference", "execution": "client", "video_id": "vid_1"},
+            ],
+        }
+        vread_out_item = {
+            "type": "video_read_call_output",
+            "call_id": "c_vr1",
+            "execution": "client",
+            "status": "completed",
+            "output": {
+                "frames": [{"timestamp_seconds": float(i), "image_url": f"data:image/jpeg;base64,{big_b64}"} for i in range(4)],
+                "audio": {"start_seconds": 0.0, "audio_url": f"data:audio/wav;base64,{big_b64}"},
+            },
+        }
+        self.assertLess(engine.estimate_item_tokens(audio_item), 5000)
+        self.assertLess(engine.estimate_item_tokens(img_item), 2000)
+        self.assertLess(engine.estimate_item_tokens(vread_out_item), 8000)
+
+        # 4. _block_text, _transcript_line, compaction & _translate_history never leak raw base64
+        secret_b64_marker = "QUFBQUFBQUFBQUFBQUFBQUFB"
+        media_hist = [
+            {"role": "developer", "content": "You are a worker."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Inspect media"},
+                    {"type": "input_audio", "audio_url": f"data:audio/mpeg;base64,{secret_b64_marker}"},
+                    {"type": "input_image", "image_url": f"data:image/jpeg;base64,{secret_b64_marker}"},
+                    {"type": "input_video_reference", "execution": "client", "video_id": "vid_1"},
+                ],
+            },
+            vm_call,
+            vm_out,
+            vr_call,
+            {
+                "type": "video_read_call_output",
+                "call_id": "c_vr1",
+                "execution": "client",
+                "status": "completed",
+                "output": {
+                    "frames": [{"timestamp_seconds": 0.0, "image_url": f"data:image/jpeg;base64,{secret_b64_marker}"}],
+                    "audio": {"start_seconds": 0.0, "audio_url": f"data:audio/wav;base64,{secret_b64_marker}"},
+                },
+            },
+            {"role": "assistant", "content": "Done inspecting."},
+        ]
+        for item in media_hist:
+            line = engine._transcript_line(item)
+            self.assertNotIn(secret_b64_marker, line)
+            self.assertNotIn("data:image/", line)
+            self.assertNotIn("data:audio/", line)
+
+        sess = engine.SwarmSession(
+            session_id="s_comp",
+            swarm_id="sw_comp",
+            member="m_comp",
+            cwd=".",
+            mode="edit",
+            reasoning_effort="max",
+            model="gpt-6.3-astra",
+            profile="default",
+            protocol="openai-responses",
+            input_history=copy.deepcopy(media_hist),
+        )
+        rebuilt, method = engine.compact_session_history(sess, tail_budget=0, use_llm=False)
+        self.assertEqual(method, "deterministic")
+        dumped_rebuilt = json.dumps(rebuilt)
+        self.assertNotIn(secret_b64_marker, dumped_rebuilt)
+        self.assertNotIn("data:audio/", dumped_rebuilt)
+        self.assertNotIn("data:image/", dumped_rebuilt)
+
+        for proto in ("openai-chat", "anthropic-messages", "gemini-native"):
+            _, translated = engine._translate_history(media_hist, "sys", proto)
+            dumped_tr = json.dumps(translated)
+            self.assertNotIn(secret_b64_marker, dumped_tr)
+            self.assertNotIn("data:audio/", dumped_tr)
+            self.assertNotIn("data:image/", dumped_tr)
+
+        # 5. call_llm_api filters out video_read on non-Responses protocols without KeyError
+        captured_payloads: dict[str, dict[str, Any]] = {}
+
+        def proto_handler(path: str, body_obj: dict[str, Any], _hdrs: dict[str, str]):
+            captured_payloads[path] = body_obj
+            if path.endswith("/chat/completions"):
+                resp = {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}
+            elif path.endswith("/messages"):
+                resp = {"content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 5, "output_tokens": 2}, "stop_reason": "end_turn"}
+            else:
+                resp = {"candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2}}
+            return 200, "application/json", json.dumps(resp).encode("utf-8")
+
+        srv_proto = _LocalFilesAndResponsesServer(responses_handler=proto_handler)
+        try:
+            mixed_tools = [
+                engine._workspace_tools(False)[0],
+                {"type": "video_read", "execution": "client"},
+            ]
+            for proto, mdl in (
+                ("openai-chat", "deepseek-v4.1-flash"),
+                ("anthropic-messages", "claude-opus-5-5"),
+                ("gemini-native", "gemini-3-pro"),
+            ):
+                out = engine.call_llm_api(
+                    input_items=[{"role": "user", "content": "hi"}],
+                    tools=mixed_tools,
+                    model=mdl,
+                    protocol=proto,
+                    base_url=srv_proto.base_url,
+                    api_key="sk-proto-filter-test",
+                    use_websocket=False,
+                )
+                self.assertEqual(out["status"], "completed")
+            self.assertEqual(len(captured_payloads["/v1/chat/completions"]["tools"]), 1)
+            self.assertEqual(len(captured_payloads["/v1/messages"]["tools"]), 1)
+            gemini_key = next(k for k in captured_payloads if "generateContent" in k)
+            self.assertEqual(len(captured_payloads[gemini_key]["tools"][0]["functionDeclarations"]), 1)
+        finally:
+            srv_proto.close()
+
+        # 6. SwarmSession backward-compatible deserialization & round-trip
+        legacy = engine.SwarmSession.from_dict({"swarm_id": "sw", "member": "alice", "cwd": "."})
+        self.assertEqual(legacy.video_registry, {})
+        self.assertIsNone(legacy.video_execution)
+        self.assertFalse(legacy.video_read_fallback)
+        self.assertEqual(legacy.uploaded_file_ids, [])
+
+        legacy.video_registry = {"vid_abc": {"path": "/tmp/a.mp4", "rel": "a.mp4", "execution_requested": "auto", "metadata": {"duration_seconds": 2.0}}}
+        legacy.video_execution = "client"
+        legacy.video_read_fallback = True
+        legacy.uploaded_file_ids = ["file-123"]
+        roundtripped = engine.SwarmSession.from_dict(legacy.to_dict())
+        self.assertEqual(roundtripped.video_registry, legacy.video_registry)
+        self.assertEqual(roundtripped.video_execution, "client")
+        self.assertTrue(roundtripped.video_read_fallback)
+        self.assertEqual(roundtripped.uploaded_file_ids, ["file-123"])
 
 
 if __name__ == "__main__":

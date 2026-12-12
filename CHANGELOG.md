@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.0.2
+
+- **原生 OpenAI 2026-12-11 Responses API 音频与视频理解（纯标准库 `swarm/swarm_engine.py`）**：新增工作区工具 `attach_media`，完整支持原生音频输入（`input_audio` 内联 Data URL / PCM / `/v1/files` 上传引用）与原生视频理解（`video_read` `client` + `server` 双模式、`input_video_reference`、`video_metadata_call*`、`video_read_call*` 工具往返）。
+- **本地 `ffprobe`/`ffmpeg` 自动探测、安全客户端视频解码与自动兼容回退**：自动发现本地 `ffprobe`/`ffmpeg`，支持安全的客户端视频帧提取（先 `crop` 后 `scale`）与 WAV/M4A 音频切片；针对 Codex OAuth 中继端点自动降级为 `input_image` 关键帧 + 原生 `input_audio` 音轨兼容模式，并支持音频池路由缓存键（cache-key）自动重试。
+- **多模态长会话与 WebSocket 续接加固**：面向多模态输入/工具输出全面加固 WebSocket 增量续接（`_WsOutputReplay`）、上下文压缩（compaction）、Token 估算以及最高 64 MiB 会话持久化。
+
 ## 2.0.1
 
 - **全新极简黑白灰单色工作台（Vercel / Raycast 质感）**：全面去除亮/暗双主题中的大面积绿色底偏与荧光块，深色采用纯炭黑底（`#09090B`）+ 纯白高对比主按钮，浅色采用纯白/微灰底 + 纯黑主按钮，仅保留 6px 微小状态点指示运行/等待/异常；同步更新 Electron 启动背景消除启动闪绿。

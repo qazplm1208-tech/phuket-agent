@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phuket Swarm v2.0.1 core engine (pure Python 3.10+ stdlib).
+"""Phuket Swarm v2.0.2 core engine (pure Python 3.10+ stdlib).
 
 Provides:
 - Config loading & secret redaction (`SWARM_CONFIG_FILE`, default ~/.phuket-agent/swarm/server/swarm.json)
@@ -53,7 +53,7 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 # ---------------------------------------------------------------------------
 
 SERVER_NAME = "phuket-swarm"
-SERVER_VERSION = "2.0.1"
+SERVER_VERSION = "2.0.2"
 SUPPORTED_MCP_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
 
 VALID_PROTOCOLS = ("openai-responses", "openai-chat", "anthropic-messages", "gemini-native")
@@ -95,6 +95,54 @@ MAX_TOOL_OUTPUT_CHARS = 24000
 MAX_READ_FILE_CHARS = 32000
 MAX_BOARD_MESSAGE_CHARS = 16000
 MAX_FANOUT_WORKERS = 20
+
+MAX_SESSION_JSON_BYTES = 64 * 1024 * 1024
+MAX_INLINE_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_INLINE_MEDIA_DATA_URL_CHARS = 52_428_800  # 50 MiB inclusive of data:...;base64, prefix
+MAX_AUDIO_UPLOAD_BYTES = 100 * 1024 * 1024
+MAX_VIDEO_UPLOAD_BYTES = 512 * 1024 * 1024
+MAX_VIDEO_FRAME_BYTES = 50 * 1024 * 1024
+MAX_VIDEO_WAV_BYTES = 24 * 1024 * 1024
+MAX_VIDEO_READ_FRAMES = 48
+MAX_VIDEO_COMPAT_FRAMES = 8
+MAX_VIDEO_COMPAT_WIDTH = 768
+MAX_VIDEO_COMPAT_HEIGHT = 432
+MAX_VIDEO_COMPAT_AUDIO_SECONDS = 1200.0  # 20 min
+MIN_VIDEO_AUDIO_SLICE_SECONDS = 0.015  # safely >= 12.5 ms OpenAI floor
+FFPROBE_TIMEOUT_SECONDS = 30
+FFMPEG_TIMEOUT_SECONDS = 60
+
+_IMAGE_EXT_MIMES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+_AUDIO_EXT_MIMES = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".webm": "audio/webm",
+    ".ogg": "audio/ogg",
+    ".pcm": "audio/pcm",
+}
+_AUDIO_TRANSCODE_EXTS = frozenset({".flac", ".aac", ".opus"})
+_VIDEO_EXT_MIMES = {
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+    ".webm": "video/webm",
+    ".avi": "video/x-msvideo",
+    ".m4v": "video/mp4",
+}
+
+_CALL_TO_OUTPUT_TYPE = {
+    "function_call": "function_call_output",
+    "video_metadata_call": "video_metadata_call_output",
+    "video_read_call": "video_read_call_output",
+}
+_OUTPUT_TO_CALL_TYPE = {v: k for k, v in _CALL_TO_OUTPUT_TYPE.items()}
 
 PROTECTED_NAMES = {
     ".git",
@@ -323,14 +371,19 @@ def _open_leaf_readonly(path: str, flags: int) -> int:
         raise
 
 
+def _read_regular_file_bytes(path: Path, *, max_bytes: int) -> bytes:
+    with open(_guard_leaf(path), "rb", opener=_open_leaf_readonly) as f:
+        _check_regular_stat(os.fstat(f.fileno()), path.name, max_bytes=max_bytes)
+        raw = f.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(f"{path.name} exceeds size limit.")
+        return raw
+
+
 def _read_json_safe(path: Path, default: Any = None, max_bytes: int = 16 * 1024 * 1024) -> Any:
     try:
-        with open(_guard_leaf(path), "rb", opener=_open_leaf_readonly) as f:
-            _check_regular_stat(os.fstat(f.fileno()), path.name, max_bytes=max_bytes)
-            raw = f.read(max_bytes + 1)
-            if len(raw) > max_bytes:
-                raise ValueError(f"{path.name} exceeds size limit.")
-            return json.loads(raw.decode("utf-8"))
+        raw = _read_regular_file_bytes(path, max_bytes=max_bytes)
+        return json.loads(raw.decode("utf-8"))
     except FileNotFoundError:
         return copy.deepcopy(default) if default is not None else {}
 
@@ -976,6 +1029,14 @@ class _ContextLengthError(RuntimeError):
     """Request requires compaction rather than transport retry."""
 
 
+class _AudioUnsupportedRouteError(RuntimeError):
+    """Upstream route rejected audio input (may succeed after session/cache key rotation)."""
+
+
+class _VideoReadUnsupportedError(RuntimeError):
+    """Upstream endpoint does not support the native video_read tool."""
+
+
 def _context_length_detail(detail: str) -> bool:
     msg = detail.lower().replace("_", " ").replace("-", " ")
     return bool(
@@ -985,6 +1046,17 @@ def _context_length_detail(detail: str) -> bool:
             msg,
             re.DOTALL,
         )
+    )
+
+
+def _audio_unsupported_detail(detail: str) -> bool:
+    return "audio input is not supported by this model" in detail.lower()
+
+
+def _video_read_unsupported_detail(detail: str) -> bool:
+    msg = detail.lower()
+    return "unsupported tool type: video_read" in msg or (
+        "video_read" in msg and "unsupported tool type" in msg
     )
 
 
@@ -1012,8 +1084,13 @@ def _responses_stream_event(obj: Any, event: str | None = None) -> dict[str, Any
             obj.get("error"),
             response.get("error") if isinstance(response, dict) else None,
         ]
-        if _context_length_detail(json.dumps(error)):
+        detail = json.dumps(error)
+        if _context_length_detail(detail):
             raise _ContextLengthError("Responses API context length exceeded")
+        if _video_read_unsupported_detail(detail):
+            raise _VideoReadUnsupportedError("Responses API endpoint does not support tool type 'video_read'")
+        if _audio_unsupported_detail(detail):
+            raise _AudioUnsupportedRouteError("Responses API route rejected audio input")
         raise RuntimeError("Responses API stream error")
     if event in ("response.completed", "response.incomplete") and isinstance(response, dict):
         response.setdefault("status", event.split(".")[1])
@@ -1095,6 +1172,36 @@ def _replay_call(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _replay_video_metadata_call(item: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "type": "video_metadata_call",
+        "id": item.get("id") or f"vmc_{uuid.uuid4().hex[:12]}",
+        "call_id": item.get("call_id") or f"call_{uuid.uuid4().hex[:12]}",
+        "execution": item.get("execution", "client"),
+    }
+    for key in ("status", "video_id", "file_id"):
+        if key in item:
+            out[key] = copy.deepcopy(item[key])
+    return out
+
+
+def _replay_video_read_call(item: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "type": "video_read_call",
+        "id": item.get("id") or f"vrc_{uuid.uuid4().hex[:12]}",
+        "call_id": item.get("call_id") or f"call_{uuid.uuid4().hex[:12]}",
+        "execution": item.get("execution", "client"),
+        "status": item.get("status") or "completed",
+        "start_seconds": item.get("start_seconds", 0),
+        "end_seconds": item.get("end_seconds", 0),
+        "modalities": copy.deepcopy(item.get("modalities") or []),
+    }
+    for key in ("video_id", "file_id", "compression", "frames"):
+        if key in item:
+            out[key] = copy.deepcopy(item[key])
+    return out
+
+
 class _WsOutputReplay:
     """Match the last response's verbatim or stateless output once per original output item."""
 
@@ -1106,11 +1213,20 @@ class _WsOutputReplay:
         for i, item in enumerate(output):
             self._record(item, (i,))
             normalized = _replay_reasoning(item)
-            if item.get("type") == "message":
+            t = item.get("type")
+            if t == "message":
                 messages.append(i)
-            if item.get("type") == "function_call":
+            if t == "function_call":
                 normalized = _replay_call(item)
                 cid = normalized["call_id"]
+                self.call_ids.add(cid if isinstance(cid, str) and cid else None)
+            elif t == "video_metadata_call":
+                normalized = _replay_video_metadata_call(item)
+                cid = item.get("call_id")
+                self.call_ids.add(cid if isinstance(cid, str) and cid else None)
+            elif t == "video_read_call":
+                normalized = _replay_video_read_call(item)
+                cid = item.get("call_id")
                 self.call_ids.add(cid if isinstance(cid, str) and cid else None)
             if normalized is not None and normalized != item:
                 self._record(normalized, (i,))
@@ -1133,13 +1249,17 @@ class _WsOutputReplay:
         for i, item in enumerate(tail):
             if item.get("role") in ("developer", "system", "user"):
                 return remaining + tail[i:]
-            if item.get("type") != "function_call_output":
+            t = item.get("type")
+            is_client_output = t == "function_call_output" or (
+                t in ("video_metadata_call_output", "video_read_call_output") and item.get("execution") != "server"
+            )
+            if not is_client_output:
                 matches = candidates.get(self._key(item), ())
                 slots = next((s for s in matches if used.isdisjoint(s)), None)
                 if slots is not None:
                     used.update(slots)
                     continue
-                if item.get("type") == "function_call" and item.get("call_id") in self.call_ids:
+                if t in _CALL_TO_OUTPUT_TYPE and item.get("call_id") in self.call_ids:
                     return None
             remaining.append(item)
         return remaining
@@ -1546,13 +1666,17 @@ def _exchange(req: urllib.request.Request, protocol: str, model: str, logger: Ca
                 if exc.code == 400:
                     raise _ContextLengthError("HTTP 400: context length exceeded") from None
                 raise RuntimeError(f"HTTP {exc.code}: context length exceeded") from None
+            if exc.code == 400 and _video_read_unsupported_detail(detail):
+                raise _VideoReadUnsupportedError("HTTP 400: endpoint does not support tool type 'video_read'") from None
+            if exc.code == 400 and _audio_unsupported_detail(detail):
+                raise _AudioUnsupportedRouteError("HTTP 400: route rejected audio input") from None
             err_code = _http_error_code(detail, req)
             error = f"HTTP {exc.code} from {protocol} endpoint" + (f" ({err_code})" if err_code else "")
             if exc.code not in (502, 503, 504):
                 raise RuntimeError(error) from None
         except TRANSIENT_TRANSPORT_ERRORS as exc:
             error = f"{protocol} request failed: {type(exc).__name__}"
-        except _ContextLengthError:
+        except (_ContextLengthError, _AudioUnsupportedRouteError, _VideoReadUnsupportedError):
             raise
         except (OSError, ValueError, RuntimeError) as exc:
             raise RuntimeError(f"{protocol} request failed: {type(exc).__name__}") from None
@@ -1649,6 +1773,889 @@ def _api_request(
         concurrent.futures.wait((future,), timeout=0.1)
     _check_cancelled()
     return future.result()
+
+
+# ---------------------------------------------------------------------------
+# OpenAI Files API & Local FFmpeg/FFprobe Media Helpers
+# ---------------------------------------------------------------------------
+
+def _openai_files_url(base_url: str, file_id: str | None = None) -> str:
+    resp_url = build_api_url(base_url, "openai-responses", "gpt-6.3-astra")
+    files_url = re.sub(r"/responses$", "/files", resp_url)
+    if file_id is not None:
+        if not isinstance(file_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", file_id):
+            raise ValueError("Invalid OpenAI file_id.")
+        files_url = f"{files_url}/{quote(file_id, safe='')}"
+    return files_url
+
+
+def _sanitize_multipart_token(value: str, default: str) -> str:
+    cleaned = re.sub(r'[\r\n"\\/\x00-\x1f\x7f]', "_", value).strip()
+    return cleaned[:128] or default
+
+
+def upload_openai_file(
+    path: Path,
+    *,
+    base_url: str,
+    api_key: str,
+    purpose: str = "user_data",
+    mime_type: str = "application/octet-stream",
+    max_bytes: int = MAX_VIDEO_UPLOAD_BYTES,
+    filename: str | None = None,
+    raw_bytes: bytes | None = None,
+    logger: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Upload a file to OpenAI Files API (`POST <api_root>/files`, multipart/form-data)."""
+    _check_cancelled()
+    url = _openai_files_url(base_url)
+    key = validate_api_key(api_key)
+    safe_purpose = _sanitize_multipart_token(purpose, "user_data")
+    safe_mime = re.sub(r"[\r\n\x00-\x1f\x7f]", "", mime_type).strip() or "application/octet-stream"
+    if raw_bytes is None:
+        data = _read_regular_file_bytes(path, max_bytes=max_bytes)
+    else:
+        if len(raw_bytes) > max_bytes:
+            raise ValueError(f"{filename or path.name} exceeds upload size limit ({max_bytes} bytes).")
+        data = raw_bytes
+    if not data:
+        raise ValueError("Cannot upload an empty file.")
+    safe_name = _sanitize_multipart_token(filename or path.name, "upload.bin")
+
+    boundary = f"----PhuketSwarmBoundary{uuid.uuid4().hex}"
+    body = b"".join(
+        [
+            f"--{boundary}\r\n".encode("ascii"),
+            b'Content-Disposition: form-data; name="purpose"\r\n\r\n',
+            safe_purpose.encode("utf-8"),
+            b"\r\n",
+            f"--{boundary}\r\n".encode("ascii"),
+            f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'.encode("utf-8"),
+            f"Content-Type: {safe_mime}\r\n\r\n".encode("ascii"),
+            data,
+            b"\r\n",
+            f"--{boundary}--\r\n".encode("ascii"),
+        ]
+    )
+
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "User-Agent": f"{SERVER_NAME}/{SERVER_VERSION}",
+            "Accept": "application/json",
+        },
+    )
+    req.add_unredirected_header("Authorization", f"Bearer {key}")
+
+    try:
+        with _open_api_request(req) as resp:
+            raw_resp = resp.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw_resp) > MAX_RESPONSE_BYTES:
+                raise ValueError("Upstream Files API response too large.")
+            parsed = json.loads(raw_resp.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        with exc:
+            try:
+                detail = exc.read(8192).decode("utf-8", errors="replace")
+            except TRANSIENT_TRANSPORT_ERRORS:
+                detail = ""
+        err_code = _http_error_code(detail, req)
+        raise RuntimeError(
+            f"OpenAI Files upload failed: HTTP {exc.code}" + (f" ({err_code})" if err_code else "")
+        ) from None
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"OpenAI Files upload failed: {type(exc).__name__}") from None
+
+    if _echoes_api_key(parsed, key):
+        raise RuntimeError("Upstream echoed the request credential; Files API response discarded.")
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("id"), str) or not parsed["id"]:
+        raise RuntimeError("OpenAI Files API returned an invalid file object.")
+    if logger:
+        msg = f"FILES UPLOAD OK id={parsed['id']} bytes={len(data)}"
+        logger(msg.replace(key, "[REDACTED]") if _echoes_api_key(msg, key) else msg)
+    return parsed
+
+
+def delete_openai_file(
+    file_id: str,
+    *,
+    base_url: str,
+    api_key: str,
+    logger: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Delete an uploaded file from OpenAI Files API (`DELETE <api_root>/files/<file_id>`)."""
+    _check_cancelled()
+    url = _openai_files_url(base_url, file_id)
+    key = validate_api_key(api_key)
+    req = urllib.request.Request(
+        url,
+        method="DELETE",
+        headers={
+            "User-Agent": f"{SERVER_NAME}/{SERVER_VERSION}",
+            "Accept": "application/json",
+        },
+    )
+    req.add_unredirected_header("Authorization", f"Bearer {key}")
+
+    try:
+        with _open_api_request(req) as resp:
+            raw_resp = resp.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw_resp) > MAX_RESPONSE_BYTES:
+                raise ValueError("Upstream Files API response too large.")
+            parsed = json.loads(raw_resp.decode("utf-8")) if raw_resp.strip() else {"id": file_id, "deleted": True}
+    except urllib.error.HTTPError as exc:
+        with exc:
+            try:
+                detail = exc.read(8192).decode("utf-8", errors="replace")
+            except TRANSIENT_TRANSPORT_ERRORS:
+                detail = ""
+        err_code = _http_error_code(detail, req)
+        raise RuntimeError(
+            f"OpenAI Files delete failed: HTTP {exc.code}" + (f" ({err_code})" if err_code else "")
+        ) from None
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"OpenAI Files delete failed: {type(exc).__name__}") from None
+
+    if _echoes_api_key(parsed, key):
+        raise RuntimeError("Upstream echoed the request credential; Files API response discarded.")
+    if not isinstance(parsed, dict):
+        parsed = {"id": file_id, "deleted": True}
+    if logger:
+        msg = f"FILES DELETE OK id={file_id}"
+        logger(msg.replace(key, "[REDACTED]") if _echoes_api_key(msg, key) else msg)
+    return parsed
+
+
+def _is_usable_media_binary(path: Path, windows: bool) -> bool:
+    try:
+        return path.is_file() and (windows or os.access(path, os.X_OK))
+    except OSError:
+        return False
+
+
+def _find_media_binary(name: str, *, windows: bool | None = None) -> str | None:
+    if name not in ("ffmpeg", "ffprobe"):
+        raise ValueError(f"Unsupported media binary name: {name}")
+    is_win = (os.name == "nt") if windows is None else windows
+    exe = f"{name}.exe" if is_win else name
+
+    # 1. Explicit PHUKET_FFMPEG_DIR override
+    env_dir = os.environ.get("PHUKET_FFMPEG_DIR", "").strip()
+    if env_dir:
+        base = Path(env_dir).expanduser()
+        if _is_usable_media_binary(base, is_win) and base.stem.lower() == name:
+            return str(base.resolve())
+        for cand in (base / exe, base / "bin" / exe):
+            if _is_usable_media_binary(cand, is_win):
+                return str(cand.resolve())
+        if base.is_dir():
+            for pattern in (f"*/bin/{exe}", f"*/*/bin/{exe}"):
+                for cand in sorted(base.glob(pattern)):
+                    if _is_usable_media_binary(cand, is_win):
+                        return str(cand.resolve())
+
+    # 2. PATH via shutil.which
+    for query in ((name, exe) if is_win else (name,)):
+        found = shutil.which(query)
+        if found and _is_usable_media_binary(Path(found), is_win):
+            return str(Path(found).resolve())
+
+    # 3. Standard platform install locations
+    candidates: list[Path] = []
+    if is_win:
+        pf_dirs: list[Path] = []
+        for env_key in ("ProgramFiles", "ProgramFiles(x86)", "PROGRAMFILES", "PROGRAMFILES(X86)"):
+            val = os.environ.get(env_key, "").strip()
+            if val:
+                pf_dirs.append(Path(val))
+        default_pf = Path(r"C:\Program Files")
+        if default_pf not in pf_dirs:
+            pf_dirs.append(default_pf)
+        seen_pf: set[str] = set()
+        for pf in pf_dirs:
+            key = str(pf).casefold()
+            if key in seen_pf:
+                continue
+            seen_pf.add(key)
+            for ff_dir in (pf / "FFmpeg", pf / "ffmpeg"):
+                candidates.extend((ff_dir / exe, ff_dir / "bin" / exe))
+                if ff_dir.is_dir():
+                    for pattern in (f"*/bin/{exe}", f"*/*/bin/{exe}"):
+                        candidates.extend(sorted(ff_dir.glob(pattern)))
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            la = Path(local_app)
+            prog = la / "Programs"
+            candidates.extend((prog / "ffmpeg" / exe, prog / "ffmpeg" / "bin" / exe, prog / "FFmpeg" / "bin" / exe))
+            if prog.is_dir():
+                for pattern in (f"*ffmpeg*/bin/{exe}", f"*ffmpeg*/*/bin/{exe}", f"*FFmpeg*/bin/{exe}", f"*FFmpeg*/*/bin/{exe}"):
+                    candidates.extend(sorted(prog.glob(pattern)))
+            winget_links = la / "Microsoft" / "WinGet" / "Links" / exe
+            candidates.append(winget_links)
+            winget_pkgs = la / "Microsoft" / "WinGet" / "Packages"
+            if winget_pkgs.is_dir():
+                for pattern in (f"*FFmpeg*/*/bin/{exe}", f"*ffmpeg*/*/bin/{exe}"):
+                    candidates.extend(sorted(winget_pkgs.glob(pattern)))
+        scoop_env = os.environ.get("SCOOP", "").strip()
+        scoop_root = Path(scoop_env).expanduser() if scoop_env else (_user_home() / "scoop")
+        candidates.extend(
+            (
+                scoop_root / "shims" / exe,
+                scoop_root / "apps" / "ffmpeg" / "current" / "bin" / exe,
+            )
+        )
+        choco_root = Path(os.environ.get("ChocolateyInstall", r"C:\ProgramData\chocolatey"))
+        candidates.append(choco_root / "bin" / exe)
+    else:
+        candidates.extend(
+            (
+                Path("/opt/homebrew/bin") / name,
+                Path("/usr/local/bin") / name,
+                Path("/usr/bin") / name,
+                _user_home() / ".local" / "bin" / name,
+            )
+        )
+
+    for cand in candidates:
+        if _is_usable_media_binary(cand, is_win):
+            return str(cand.resolve())
+    return None
+
+
+def _run_media_subprocess(argv: list[str], *, timeout: int) -> tuple[int, bytes, bytes]:
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
+        raise ValueError("Media subprocess requires a non-empty list of string arguments.")
+    _check_cancelled()
+    popen_kwargs: dict[str, Any] = {
+        "shell": False,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "env": _clean_child_env(),
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(argv, **popen_kwargs)
+    event = _cancel_event.get()
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            _check_cancelled()
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            try:
+                stdout_b, stderr_b = proc.communicate(timeout=left if event is None else min(left, 0.2))
+                return int(proc.returncode or 0), stdout_b or b"", stderr_b or b""
+            except subprocess.TimeoutExpired:
+                if event is None:
+                    raise
+    except (subprocess.TimeoutExpired, _TurnCancelled):
+        _kill_process_tree(proc)
+        try:
+            proc.communicate(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        raise
+
+
+def _parse_ffprobe_fps(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        val = float(value)
+        return val if math.isfinite(val) and 0 < val <= 1000.0 else None
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s or s in ("0/0", "N/A"):
+        return None
+    try:
+        if "/" in s:
+            num_s, den_s = s.split("/", 1)
+            num, den = float(num_s), float(den_s)
+            if den <= 0:
+                return None
+            val = num / den
+        else:
+            val = float(s)
+    except ValueError:
+        return None
+    return val if math.isfinite(val) and 0 < val <= 1000.0 else None
+
+
+def _parse_ffprobe_duration(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        val = float(value)
+        return val if math.isfinite(val) and val > 0 else None
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s or s == "N/A":
+        return None
+    try:
+        val = float(s)
+        return val if math.isfinite(val) and val > 0 else None
+    except ValueError:
+        pass
+    m = re.fullmatch(r"(\d+):(\d+):(\d+(?:\.\d+)?)", s)
+    if m:
+        val = int(m.group(1)) * 3600.0 + int(m.group(2)) * 60.0 + float(m.group(3))
+        return val if math.isfinite(val) and val > 0 else None
+    return None
+
+
+def _probe_video_metadata(path: Path) -> dict[str, Any]:
+    """Probe local video file with ffprobe and return OpenAI ResponseVideoMetadata."""
+    _check_regular_stat(path.lstat(), path.name)
+    ffprobe = _find_media_binary("ffprobe")
+    if not ffprobe:
+        raise RuntimeError("ffprobe binary not found; install FFmpeg or set PHUKET_FFMPEG_DIR.")
+    argv = [
+        ffprobe,
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(path),
+    ]
+    rc, stdout_b, stderr_b = _run_media_subprocess(argv, timeout=FFPROBE_TIMEOUT_SECONDS)
+    if rc != 0:
+        err_txt = stderr_b.decode("utf-8", errors="replace").strip()[:400]
+        raise RuntimeError(f"ffprobe failed (exit {rc}): {err_txt or 'unknown error'}")
+    try:
+        info = json.loads(stdout_b.decode("utf-8"))
+    except ValueError as exc:
+        raise RuntimeError(f"ffprobe returned invalid JSON: {exc}") from None
+
+    streams = info.get("streams") if isinstance(info, dict) else None
+    fmt = info.get("format") if isinstance(info, dict) else None
+    if not isinstance(streams, list):
+        raise ValueError("ffprobe output missing streams list.")
+
+    video_streams = [s for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"]
+    primary_video = next(
+        (s for s in video_streams if not (isinstance(s.get("disposition"), dict) and s["disposition"].get("attached_pic") == 1)),
+        video_streams[0] if video_streams else None,
+    )
+    if primary_video is None:
+        raise ValueError("File does not contain a video stream.")
+
+    width = int(primary_video.get("width") or 0)
+    height = int(primary_video.get("height") or 0)
+    if width < 1 or height < 1:
+        raise ValueError("Video stream has invalid dimensions.")
+
+    # Account for display rotation so metadata width/height match decoded FFmpeg frame dimensions.
+    rotation = 0
+    tags = primary_video.get("tags") if isinstance(primary_video.get("tags"), dict) else {}
+    if "rotate" in tags:
+        try:
+            rotation = int(float(tags["rotate"]))
+        except (TypeError, ValueError):
+            rotation = 0
+    for side in primary_video.get("side_data_list") or []:
+        if isinstance(side, dict) and "rotation" in side:
+            try:
+                rotation = int(float(side["rotation"]))
+                break
+            except (TypeError, ValueError):
+                pass
+    if abs(rotation) % 180 == 90:
+        width, height = height, width
+
+    duration = (
+        _parse_ffprobe_duration(fmt.get("duration") if isinstance(fmt, dict) else None)
+        or _parse_ffprobe_duration(primary_video.get("duration"))
+        or _parse_ffprobe_duration(tags.get("DURATION") or tags.get("duration"))
+    )
+    if duration is None or duration <= 0:
+        raise ValueError("Could not determine positive video duration.")
+
+    has_audio = any(isinstance(s, dict) and s.get("codec_type") == "audio" for s in streams)
+
+    source_fps = (
+        _parse_ffprobe_fps(primary_video.get("avg_frame_rate"))
+        or _parse_ffprobe_fps(primary_video.get("r_frame_rate"))
+    )
+    if source_fps is None:
+        nb_frames = primary_video.get("nb_frames")
+        try:
+            nf = int(nb_frames) if nb_frames is not None else 0
+        except (TypeError, ValueError):
+            nf = 0
+        if nf > 0 and duration > 0:
+            source_fps = nf / duration
+        else:
+            source_fps = 30.0
+
+    return {
+        "duration_seconds": round(float(duration), 6),
+        "width": int(width),
+        "height": int(height),
+        "has_audio": bool(has_audio),
+        "source_fps": round(float(source_fps), 4),
+    }
+
+
+def _encode_data_url(mime_type: str, raw: bytes) -> str:
+    return f"data:{mime_type};base64,{base64.b64encode(raw).decode('ascii')}"
+
+
+def _decode_video_read_slice(path: Path, metadata: dict[str, Any], call: dict[str, Any]) -> dict[str, Any]:
+    """Execute a client-side OpenAI `video_read_call` locally using ffmpeg and return `ResponseVideoMedia`."""
+    _check_regular_stat(path.lstat(), path.name)
+    ffmpeg = _find_media_binary("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg binary not found; install FFmpeg or set PHUKET_FFMPEG_DIR.")
+
+    duration = float(metadata.get("duration_seconds") or 0.0)
+    src_w = int(metadata.get("width") or 0)
+    src_h = int(metadata.get("height") or 0)
+    has_audio = bool(metadata.get("has_audio", False))
+    if not math.isfinite(duration) or duration <= 0 or src_w < 1 or src_h < 1:
+        raise ValueError("Invalid video metadata.")
+
+    try:
+        start_seconds = float(call.get("start_seconds", 0.0))
+        end_seconds = float(call.get("end_seconds", 0.0))
+    except (TypeError, ValueError):
+        raise ValueError("start_seconds and end_seconds must be numbers.") from None
+    if not math.isfinite(start_seconds) or not math.isfinite(end_seconds):
+        raise ValueError("start_seconds and end_seconds must be finite numbers.")
+    if start_seconds < 0:
+        raise ValueError("start_seconds must be >= 0.")
+    if end_seconds <= start_seconds:
+        raise ValueError("end_seconds must be > start_seconds.")
+    if start_seconds >= duration:
+        raise ValueError(f"start_seconds ({start_seconds}) is >= video duration ({duration}).")
+
+    effective_end = min(end_seconds, duration)
+    slice_duration = effective_end - start_seconds
+    if slice_duration <= 0:
+        raise ValueError("Requested video slice has non-positive duration.")
+
+    raw_modalities = call.get("modalities")
+    if not isinstance(raw_modalities, list) or not raw_modalities:
+        raise ValueError("modalities must be a non-empty list of 'frames' and/or 'audio'.")
+    modalities = [m for m in raw_modalities if m in ("frames", "audio")]
+    if not modalities:
+        raise ValueError("modalities must contain 'frames' and/or 'audio'.")
+
+    result: dict[str, Any] = {}
+
+    with tempfile.TemporaryDirectory(prefix="phuket_vread_") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+
+        if "frames" in modalities:
+            frames_cfg = call.get("frames") if isinstance(call.get("frames"), dict) else {}
+            try:
+                req_fps = float(frames_cfg.get("fps", 1.0))
+            except (TypeError, ValueError):
+                raise ValueError("frames.fps must be a positive number.") from None
+            if not math.isfinite(req_fps) or req_fps <= 0:
+                raise ValueError("frames.fps must be > 0.")
+
+            effective_fps = min(req_fps, MAX_VIDEO_READ_FRAMES / slice_duration)
+
+            # CRITICAL SPEC: apply crop=w:h:x:y (source pixels, top-left, safely clamped) BEFORE scale=w:h.
+            vf_spatial: list[str] = []
+            crop = frames_cfg.get("crop")
+            if isinstance(crop, dict):
+                try:
+                    rx = int(crop["x"])
+                    ry = int(crop["y"])
+                    rw = int(crop["width"])
+                    rh = int(crop["height"])
+                except (KeyError, TypeError, ValueError):
+                    raise ValueError("frames.crop requires integer x, y, width, height.") from None
+                if rx < 0 or ry < 0 or rw < 1 or rh < 1:
+                    raise ValueError("frames.crop requires x>=0, y>=0, width>=1, height>=1.")
+                cx = max(0, min(rx, src_w - 1))
+                cy = max(0, min(ry, src_h - 1))
+                cw = max(1, min(rw, src_w - cx))
+                ch = max(1, min(rh, src_h - cy))
+                vf_spatial.append(f"crop={cw}:{ch}:{cx}:{cy}")
+
+            size = frames_cfg.get("size")
+            if isinstance(size, dict):
+                try:
+                    sw = int(size["width"])
+                    sh = int(size["height"])
+                except (KeyError, TypeError, ValueError):
+                    raise ValueError("frames.size requires integer width and height.") from None
+                if sw < 1 or sh < 1:
+                    raise ValueError("frames.size requires width>=1 and height>=1.")
+                sw = max(1, min(sw, 4096))
+                sh = max(1, min(sh, 4096))
+                vf_spatial.append(f"scale={sw}:{sh}")
+
+            vf_chain = ",".join([*vf_spatial, f"fps={effective_fps:.6f}"])
+            out_pattern = str(tmp_dir / "frame_%05d.jpg")
+            argv = [
+                ffmpeg,
+                "-v",
+                "error",
+                "-y",
+                "-ss",
+                f"{start_seconds:.6f}",
+                "-i",
+                str(path),
+                "-t",
+                f"{slice_duration:.6f}",
+                "-vf",
+                vf_chain,
+                "-frames:v",
+                str(MAX_VIDEO_READ_FRAMES),
+                "-q:v",
+                "4",
+                "-an",
+                "-sn",
+                "-dn",
+                out_pattern,
+            ]
+            rc, _, stderr_b = _run_media_subprocess(argv, timeout=FFMPEG_TIMEOUT_SECONDS)
+            if rc != 0:
+                err_txt = stderr_b.decode("utf-8", errors="replace").strip()[:400]
+                raise RuntimeError(f"ffmpeg frame decode failed (exit {rc}): {err_txt or 'unknown error'}")
+
+            frame_files = sorted(tmp_dir.glob("frame_*.jpg"))
+            if not frame_files:
+                # Guarantee at least 1 frame for valid duration slices
+                single_path = tmp_dir / "frame_00001.jpg"
+                for seek_ts in (start_seconds, max(0.0, duration - 0.05)):
+                    fb_argv = [
+                        ffmpeg,
+                        "-v",
+                        "error",
+                        "-y",
+                        "-ss",
+                        f"{seek_ts:.6f}",
+                        "-i",
+                        str(path),
+                    ]
+                    if vf_spatial:
+                        fb_argv.extend(["-vf", ",".join(vf_spatial)])
+                    fb_argv.extend(["-frames:v", "1", "-q:v", "4", "-an", "-sn", "-dn", str(single_path)])
+                    rc_fb, _, _ = _run_media_subprocess(fb_argv, timeout=FFMPEG_TIMEOUT_SECONDS)
+                    if rc_fb == 0 and single_path.is_file() and single_path.stat().st_size > 0:
+                        frame_files = [single_path]
+                        break
+            if not frame_files:
+                raise RuntimeError("ffmpeg produced no frames for the requested video slice.")
+
+            n_frames = len(frame_files)
+            step = min(1.0 / effective_fps, slice_duration / n_frames) if n_frames > 1 else 0.0
+            frames_out: list[dict[str, Any]] = []
+            prev_ts = -1.0
+            for idx, fpath in enumerate(frame_files):
+                raw_ts = start_seconds + idx * step
+                if raw_ts >= effective_end:
+                    break
+                ts = round(raw_ts, 6)
+                if ts >= effective_end or ts <= prev_ts:
+                    ts = raw_ts
+                if ts >= effective_end or ts <= prev_ts:
+                    continue
+                img_bytes = fpath.read_bytes()
+                if not img_bytes:
+                    continue
+                if len(img_bytes) > MAX_VIDEO_FRAME_BYTES:
+                    raise ValueError("Decoded video frame exceeds 50 MiB limit.")
+                img_url = _encode_data_url("image/jpeg", img_bytes)
+                if len(img_url) > MAX_INLINE_MEDIA_DATA_URL_CHARS:
+                    raise ValueError("Decoded video frame data URL exceeds 50 MiB limit.")
+                frames_out.append({"timestamp_seconds": ts, "image_url": img_url})
+                prev_ts = ts
+
+            if not frames_out:
+                raise RuntimeError("Failed to encode any valid frames for the requested video slice.")
+            result["frames"] = frames_out
+
+        if "audio" in modalities and has_audio and slice_duration >= MIN_VIDEO_AUDIO_SLICE_SECONDS:
+            wav_path = tmp_dir / "slice.wav"
+            wav_argv = [
+                ffmpeg,
+                "-v",
+                "error",
+                "-y",
+                "-ss",
+                f"{start_seconds:.6f}",
+                "-i",
+                str(path),
+                "-t",
+                f"{slice_duration:.6f}",
+                "-vn",
+                "-sn",
+                "-dn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                "-f",
+                "wav",
+                str(wav_path),
+            ]
+            rc_a, _, _ = _run_media_subprocess(wav_argv, timeout=FFMPEG_TIMEOUT_SECONDS)
+            # 16kHz mono s16le: 12.5 ms == 200 samples == 400 PCM bytes (+ 44-byte RIFF header)
+            if rc_a == 0 and wav_path.is_file() and wav_path.stat().st_size >= 44 + 400:
+                wav_size = wav_path.stat().st_size
+                audio_url: str | None = None
+                if wav_size <= MAX_VIDEO_WAV_BYTES:
+                    cand_url = _encode_data_url("audio/wav", wav_path.read_bytes())
+                    if len(cand_url) <= MAX_INLINE_MEDIA_DATA_URL_CHARS:
+                        audio_url = cand_url
+                if audio_url is None:
+                    m4a_path = tmp_dir / "slice.m4a"
+                    m4a_argv = [
+                        ffmpeg,
+                        "-v",
+                        "error",
+                        "-y",
+                        "-ss",
+                        f"{start_seconds:.6f}",
+                        "-i",
+                        str(path),
+                        "-t",
+                        f"{slice_duration:.6f}",
+                        "-vn",
+                        "-sn",
+                        "-dn",
+                        "-ac",
+                        "1",
+                        "-ar",
+                        "16000",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "64k",
+                        "-movflags",
+                        "+faststart",
+                        str(m4a_path),
+                    ]
+                    rc_m, _, stderr_m = _run_media_subprocess(m4a_argv, timeout=FFMPEG_TIMEOUT_SECONDS)
+                    if rc_m != 0 or not m4a_path.is_file() or m4a_path.stat().st_size == 0:
+                        err_m = stderr_m.decode("utf-8", errors="replace").strip()[:400]
+                        raise RuntimeError(f"ffmpeg audio M4A fallback failed (exit {rc_m}): {err_m or 'unknown error'}")
+                    cand_url = _encode_data_url("audio/mp4", m4a_path.read_bytes())
+                    if len(cand_url) > MAX_INLINE_MEDIA_DATA_URL_CHARS:
+                        raise ValueError("Decoded video audio slice exceeds 50 MiB data URL limit; request a shorter range.")
+                    audio_url = cand_url
+                result["audio"] = {"start_seconds": start_seconds, "audio_url": audio_url}
+
+    return result
+
+
+def _extract_video_compat_parts(path: Path, metadata: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract up to 8 keyframe JPEGs (<=768x432) + native audio track (<=20 min, <=50 MiB) for compat fallback."""
+    _check_regular_stat(path.lstat(), path.name)
+    ffmpeg = _find_media_binary("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg binary not found; install FFmpeg or set PHUKET_FFMPEG_DIR.")
+
+    duration = float(metadata.get("duration_seconds") or 0.0)
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Invalid video duration for compat extraction.")
+    has_audio = bool(metadata.get("has_audio", False))
+
+    n_frames = 1 if duration < 1.0 else min(MAX_VIDEO_COMPAT_FRAMES, max(1, int(math.ceil(duration))))
+    timestamps = (
+        [min(0.5 * duration, max(0.0, duration - 0.05))]
+        if n_frames == 1
+        else [round((i + 0.5) * duration / n_frames, 3) for i in range(n_frames)]
+    )
+    scale_filter = (
+        f"scale='min({MAX_VIDEO_COMPAT_WIDTH},iw)':'min({MAX_VIDEO_COMPAT_HEIGHT},ih)':"
+        "force_original_aspect_ratio=decrease"
+    )
+    parts: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="phuket_vcompat_") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        extracted_frames = 0
+        for idx, ts in enumerate(timestamps):
+            out_jpg = tmp_dir / f"compat_{idx:02d}.jpg"
+            argv = [
+                ffmpeg,
+                "-v",
+                "error",
+                "-y",
+                "-ss",
+                f"{ts:.6f}",
+                "-i",
+                str(path),
+                "-frames:v",
+                "1",
+                "-vf",
+                scale_filter,
+                "-q:v",
+                "5",
+                "-an",
+                "-sn",
+                "-dn",
+                str(out_jpg),
+            ]
+            rc, _, _ = _run_media_subprocess(argv, timeout=FFMPEG_TIMEOUT_SECONDS)
+            if rc == 0 and out_jpg.is_file() and out_jpg.stat().st_size > 0:
+                img_url = _encode_data_url("image/jpeg", out_jpg.read_bytes())
+                if len(img_url) <= MAX_INLINE_MEDIA_DATA_URL_CHARS:
+                    parts.append({"type": "input_text", "text": f"[Video frame at {ts:.2f}s]"})
+                    parts.append({"type": "input_image", "image_url": img_url})
+                    extracted_frames += 1
+
+        if extracted_frames == 0:
+            out_jpg = tmp_dir / "compat_fallback.jpg"
+            argv = [
+                ffmpeg,
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                str(path),
+                "-frames:v",
+                "1",
+                "-vf",
+                scale_filter,
+                "-q:v",
+                "5",
+                "-an",
+                "-sn",
+                "-dn",
+                str(out_jpg),
+            ]
+            rc, _, stderr_b = _run_media_subprocess(argv, timeout=FFMPEG_TIMEOUT_SECONDS)
+            if rc != 0 or not out_jpg.is_file() or out_jpg.stat().st_size == 0:
+                err_txt = stderr_b.decode("utf-8", errors="replace").strip()[:400]
+                raise RuntimeError(f"ffmpeg compat keyframe extraction failed: {err_txt or 'no frames'}")
+            img_url = _encode_data_url("image/jpeg", out_jpg.read_bytes())
+            parts.append({"type": "input_text", "text": "[Video frame at 0.00s]"})
+            parts.append({"type": "input_image", "image_url": img_url})
+
+        if has_audio and duration >= MIN_VIDEO_AUDIO_SLICE_SECONDS:
+            audio_dur = min(duration, MAX_VIDEO_COMPAT_AUDIO_SECONDS)
+            audio_url: str | None = None
+            attempts: list[tuple[str, str, list[str]]] = [
+                (
+                    "compat_audio.mp3",
+                    "audio/mpeg",
+                    ["-c:a", "libmp3lame", "-b:a", "64k"],
+                ),
+                (
+                    "compat_audio.wav",
+                    "audio/wav",
+                    ["-c:a", "pcm_s16le", "-f", "wav"],
+                ),
+                (
+                    "compat_audio.m4a",
+                    "audio/mp4",
+                    ["-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart"],
+                ),
+            ]
+            for fname, mime, codec_args in attempts:
+                out_audio = tmp_dir / fname
+                a_argv = [
+                    ffmpeg,
+                    "-v",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(path),
+                    "-t",
+                    f"{audio_dur:.6f}",
+                    "-vn",
+                    "-sn",
+                    "-dn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    *codec_args,
+                    str(out_audio),
+                ]
+                rc_a, _, _ = _run_media_subprocess(a_argv, timeout=FFMPEG_TIMEOUT_SECONDS)
+                min_sz = (44 + 400) if mime == "audio/wav" else 1
+                if rc_a == 0 and out_audio.is_file() and out_audio.stat().st_size >= min_sz:
+                    cand_url = _encode_data_url(mime, out_audio.read_bytes())
+                    if len(cand_url) <= MAX_INLINE_MEDIA_DATA_URL_CHARS:
+                        audio_url = cand_url
+                        break
+            if audio_url:
+                trunc = f" (truncated from {duration:.1f}s to 20m limit)" if duration > MAX_VIDEO_COMPAT_AUDIO_SECONDS else ""
+                parts.append({"type": "input_text", "text": f"[Video audio track 0.00s-{audio_dur:.2f}s{trunc}]"})
+                parts.append({"type": "input_audio", "audio_url": audio_url})
+
+    return parts
+
+
+def _transcode_audio_for_openai(path: Path) -> tuple[bytes, str, str]:
+    """Transcode .flac/.aac/.opus audio to OpenAI-supported MP3 (fallback WAV) using local ffmpeg."""
+    _check_regular_stat(path.lstat(), path.name)
+    ffmpeg = _find_media_binary("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError(f"Transcoding '{path.suffix.lower()}' audio requires local ffmpeg (not found).")
+    with tempfile.TemporaryDirectory(prefix="phuket_atrans_") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        mp3_path = tmp_dir / f"{path.stem}.mp3"
+        rc, _, _ = _run_media_subprocess(
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                str(path),
+                "-vn",
+                "-sn",
+                "-dn",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "128k",
+                str(mp3_path),
+            ],
+            timeout=FFMPEG_TIMEOUT_SECONDS,
+        )
+        if rc == 0 and mp3_path.is_file() and mp3_path.stat().st_size > 0:
+            return mp3_path.read_bytes(), "audio/mpeg", mp3_path.name
+        wav_path = tmp_dir / f"{path.stem}.wav"
+        rc_w, _, stderr_w = _run_media_subprocess(
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                str(path),
+                "-vn",
+                "-sn",
+                "-dn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                "-f",
+                "wav",
+                str(wav_path),
+            ],
+            timeout=FFMPEG_TIMEOUT_SECONDS,
+        )
+        if rc_w == 0 and wav_path.is_file() and wav_path.stat().st_size > 44:
+            return wav_path.read_bytes(), "audio/wav", wav_path.name
+        err_txt = stderr_w.decode("utf-8", errors="replace").strip()[:400]
+        raise RuntimeError(f"ffmpeg audio transcode failed: {err_txt or 'unknown error'}")
 
 
 def _message_item(text: str, role: str = "assistant") -> dict[str, Any]:
@@ -1751,13 +2758,25 @@ def _translate_history(history: list[dict[str, Any]], instructions: str, protoco
     for item in history:
         role, kind = item.get("role"), item.get("type")
         if role in ("developer", "system"):
-            systems.append(_text_of(item.get("content")))
+            systems.append(_block_text(item.get("content")))
         elif role in ("user", "assistant"):
-            text = _text_of(item.get("content"))
+            text = _block_text(item.get("content"))
             if chat:
                 turns.append({"role": role, "content": text})
             elif text:
                 add(role, {"text": text} if gemini else {"type": "text", "text": text})
+        elif kind in ("video_metadata_call", "video_read_call"):
+            summary_txt = f"[{_video_item_summary(item)}]"
+            if chat:
+                turns.append({"role": "assistant", "content": summary_txt})
+            else:
+                add("assistant", {"text": summary_txt} if gemini else {"type": "text", "text": summary_txt})
+        elif kind in ("video_metadata_call_output", "video_read_call_output"):
+            summary_txt = f"[{_video_item_summary(item)}]"
+            if chat:
+                turns.append({"role": "user", "content": summary_txt})
+            else:
+                add("user", {"text": summary_txt} if gemini else {"type": "text", "text": summary_txt})
         elif kind == "function_call":
             name, cid = item["name"], item["call_id"]
             args = parse_tool_arguments(item["arguments"])
@@ -1840,18 +2859,22 @@ def call_llm_api(
         )
 
     system, turns = _translate_history(input_items, instructions, protocol)
-    declarations = [{k: t[k] for k in ("name", "description", "parameters")} for t in (tools or [])]
+    declarations = [
+        {k: t[k] for k in ("name", "description", "parameters")}
+        for t in (tools or [])
+        if t.get("type") == "function"
+    ]
 
     if protocol == "openai-chat":
         payload = {"model": model, "messages": ([{"role": "system", "content": system}] if system else []) + turns}
-        if tools:
+        if declarations:
             payload.update(tools=[{"type": "function", "function": d} for d in declarations], tool_choice="auto")
     elif protocol == "anthropic-messages":
         payload = {"model": model, "messages": turns, "max_tokens": 16384}
         blocks = _mark_anthropic_breakpoints(system, turns)
         if blocks:
             payload["system"] = blocks
-        if tools:
+        if declarations:
             payload["tools"] = [
                 {"name": d["name"], "description": d["description"], "input_schema": d["parameters"]} for d in declarations
             ]
@@ -1859,7 +2882,7 @@ def call_llm_api(
         payload = {"contents": turns}
         if system:
             payload["systemInstruction"] = {"parts": [{"text": system}]}
-        if tools:
+        if declarations:
             payload["tools"] = [
                 {"functionDeclarations": [{**d, "parameters": _gemini_schema(d["parameters"])} for d in declarations]}
             ]
@@ -1933,11 +2956,92 @@ _CHUNK_TAG_PREFIX = "<COMPACTED_CONTEXT_CHUNK"
 _CHUNK_END_TAG = "</COMPACTED_CONTEXT_CHUNK>"
 
 
+def _parse_data_url_info(url: Any) -> tuple[str, int]:
+    if not isinstance(url, str):
+        return "application/octet-stream", 0
+    if url.startswith("data:"):
+        header, sep, payload = url.partition(",")
+        mime = header[5:].split(";", 1)[0].strip().lower() or "application/octet-stream"
+        approx_bytes = (len(payload) * 3) // 4 if sep else 0
+        return mime, approx_bytes
+    return "url", 0
+
+
+def _describe_media_block(block: dict[str, Any]) -> str:
+    btype = block.get("type")
+    if btype == "input_image":
+        mime, nbytes = _parse_data_url_info(block.get("image_url"))
+        kb = max(1, (nbytes + 1023) // 1024) if nbytes else 0
+        return f"[image: {mime}, ~{kb}KB]" if kb else f"[image: {mime}]"
+    if btype == "input_audio":
+        if block.get("file_id"):
+            return f"[audio: file_id={block['file_id']}]"
+        mime, nbytes = _parse_data_url_info(block.get("audio_url"))
+        kb = max(1, (nbytes + 1023) // 1024) if nbytes else 0
+        fmt = block.get("format") if isinstance(block.get("format"), dict) else {}
+        sr = f", {fmt['sample_rate']}Hz" if fmt.get("sample_rate") else ""
+        return f"[audio: {mime}{sr}, ~{kb}KB]" if kb else f"[audio: {mime}{sr}]"
+    if btype == "input_video_reference":
+        exec_mode = block.get("execution", "client")
+        ref = block.get("video_id") or block.get("file_id") or "unknown"
+        return f"[video reference: execution={exec_mode}, id={ref}]"
+    return ""
+
+
+def _video_item_summary(item: dict[str, Any]) -> str:
+    kind = item.get("type")
+    cid = item.get("call_id", "")
+    ref = item.get("video_id") or item.get("file_id") or ""
+    if kind == "video_metadata_call":
+        return f"video_metadata_call {cid}: execution={item.get('execution')} id={ref}"
+    if kind == "video_metadata_call_output":
+        out = item.get("output")
+        desc = out if isinstance(out, str) else dump(out)
+        return f"video_metadata_result {cid}: {_preview(desc, 600)}"
+    if kind == "video_read_call":
+        return (
+            f"video_read_call {cid}: id={ref} range=[{item.get('start_seconds')}, {item.get('end_seconds')}) "
+            f"modalities={item.get('modalities')} frames={item.get('frames')}"
+        )
+    if kind == "video_read_call_output":
+        out = item.get("output")
+        if isinstance(out, str):
+            return f"video_read_result {cid}: {_preview(out, 600)}"
+        if isinstance(out, dict):
+            parts: list[str] = []
+            frames = out.get("frames")
+            if isinstance(frames, list):
+                if frames:
+                    t0 = frames[0].get("timestamp_seconds") if isinstance(frames[0], dict) else None
+                    t1 = frames[-1].get("timestamp_seconds") if isinstance(frames[-1], dict) else None
+                    parts.append(f"{len(frames)} frames ({t0}s..{t1}s)")
+                else:
+                    parts.append("0 frames")
+            audio = out.get("audio")
+            if isinstance(audio, dict):
+                mime, nbytes = _parse_data_url_info(audio.get("audio_url"))
+                kb = max(1, (nbytes + 1023) // 1024) if nbytes else 0
+                parts.append(f"audio from {audio.get('start_seconds')}s ({mime}, ~{kb}KB)")
+            return f"video_read_result {cid}: {', '.join(parts) or 'empty media'}"
+        return f"video_read_result {cid}: empty"
+    return str(kind)
+
+
 def _block_text(value: Any) -> str:
     if isinstance(value, str):
         return value
     if isinstance(value, list):
-        return "\n".join(b["text"] for b in value if isinstance(b, dict) and isinstance(b.get("text"), str))
+        parts: list[str] = []
+        for b in value:
+            if not isinstance(b, dict):
+                continue
+            if isinstance(b.get("text"), str):
+                parts.append(b["text"])
+            elif b.get("type") in ("input_image", "input_audio", "input_video_reference"):
+                desc = _describe_media_block(b)
+                if desc:
+                    parts.append(desc)
+        return "\n".join(parts)
     return ""
 
 
@@ -1954,10 +3058,69 @@ def estimate_text_tokens(text: str) -> int:
     return int(ascii_chars / 3.2 + (len(text) - ascii_chars) * 1.2)
 
 
+def _estimate_image_tokens(image_url: Any) -> int:
+    _, nbytes = _parse_data_url_info(image_url)
+    if nbytes <= 0:
+        return 280
+    # Vision tiles scale sublinearly with byte size; never count raw base64 chars as text.
+    return max(256, min(1200, 256 + nbytes // 1024))
+
+
+def _estimate_audio_tokens(audio_url: Any, file_id: Any = None, fmt: Any = None) -> int:
+    if not audio_url and file_id:
+        return 600  # ~1 min conservative placeholder for server-hosted audio
+    mime, nbytes = _parse_data_url_info(audio_url)
+    if nbytes <= 0:
+        return 64
+    if any(tok in mime for tok in ("wav", "pcm")):
+        sr = 16000
+        if isinstance(fmt, dict) and isinstance(fmt.get("sample_rate"), int) and fmt["sample_rate"] > 0:
+            sr = fmt["sample_rate"]
+        bytes_per_sec = max(8000, sr * 2)
+    else:
+        bytes_per_sec = 10_000  # ~80 kbps compressed audio estimate
+    seconds = nbytes / bytes_per_sec
+    return max(32, min(24_000, int(math.ceil(seconds * 12))))
+
+
 def estimate_item_tokens(item: dict[str, Any]) -> int:
-    if item.get("type") == "reasoning" and item.get("encrypted_content"):
+    kind = item.get("type")
+    if kind == "reasoning" and item.get("encrypted_content"):
         summary = json.dumps(item.get("summary", []), ensure_ascii=False)
         return 16 + estimate_text_tokens(summary) + len(item["encrypted_content"]) // 15
+    if kind == "video_read_call_output":
+        out = item.get("output")
+        if isinstance(out, str):
+            return 16 + estimate_text_tokens(out)
+        if isinstance(out, dict):
+            total = 24
+            for frame in out.get("frames") or []:
+                if isinstance(frame, dict):
+                    total += 12 + _estimate_image_tokens(frame.get("image_url"))
+            audio = out.get("audio")
+            if isinstance(audio, dict):
+                total += 12 + _estimate_audio_tokens(audio.get("audio_url"))
+            return total
+        return 24
+    content = item.get("content")
+    if isinstance(content, list):
+        total = 12
+        for block in content:
+            if not isinstance(block, dict):
+                total += 4 + estimate_text_tokens(str(block))
+                continue
+            btype = block.get("type")
+            if btype in ("input_text", "output_text", "text"):
+                total += 4 + estimate_text_tokens(str(block.get("text", "")))
+            elif btype == "input_image":
+                total += _estimate_image_tokens(block.get("image_url"))
+            elif btype == "input_audio":
+                total += _estimate_audio_tokens(block.get("audio_url"), block.get("file_id"), block.get("format"))
+            elif btype == "input_video_reference":
+                total += 48
+            else:
+                total += 8 + estimate_text_tokens(json.dumps(block, ensure_ascii=False))
+        return total
     return 12 + estimate_text_tokens(json.dumps(item, ensure_ascii=False))
 
 
@@ -1967,16 +3130,18 @@ def estimate_history_tokens(history: list[dict[str, Any]]) -> int:
 
 def _atomic_groups(items: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     outputs = {
-        item["call_id"]: i
+        (item["type"], item["call_id"]): i
         for i, item in enumerate(items)
-        if item.get("type") == "function_call_output" and item.get("call_id")
+        if item.get("type") in _OUTPUT_TO_CALL_TYPE and item.get("call_id")
     }
     spans: dict[int, int] = {}
     preamble = 0
     for i, item in enumerate(items):
-        if item.get("type") == "function_call":
-            spans[preamble] = max(i, outputs.get(item.get("call_id"), i))
-        if item.get("type") != "reasoning" and item.get("role") != "assistant":
+        t = item.get("type")
+        if t in _CALL_TO_OUTPUT_TYPE:
+            out_idx = outputs.get((_CALL_TO_OUTPUT_TYPE[t], item.get("call_id")), i)
+            spans[preamble] = max(spans.get(preamble, i), i, out_idx)
+        if t != "reasoning" and item.get("role") != "assistant":
             preamble = i + 1
     groups: list[list[dict[str, Any]]] = []
     start = end = 0
@@ -1989,28 +3154,29 @@ def _atomic_groups(items: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
 
 
 def _strip_unpaired_calls(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Trim any dangling unpaired function_call items so forked/restored history is always replayable."""
-    outputs = {
-        item.get("call_id")
-        for item in history
-        if item.get("type") == "function_call_output" and item.get("call_id")
-    }
-    calls = {
-        item.get("call_id")
-        for item in history
-        if item.get("type") == "function_call" and item.get("call_id")
-    }
-    unpaired_calls = calls - outputs
-    unpaired_outputs = outputs - calls
+    """Trim any dangling unpaired function/video call items so forked/restored history is always replayable."""
+    paired_outputs: set[tuple[str, str]] = set()
+    paired_calls: set[tuple[str, str]] = set()
+    for item in history:
+        t = item.get("type")
+        cid = item.get("call_id")
+        if not isinstance(cid, str) or not cid:
+            continue
+        if t in _CALL_TO_OUTPUT_TYPE:
+            paired_calls.add((t, cid))
+        elif t in _OUTPUT_TO_CALL_TYPE:
+            paired_outputs.add((_OUTPUT_TO_CALL_TYPE[t], cid))
+    unpaired_calls = paired_calls - paired_outputs
+    unpaired_outputs = paired_outputs - paired_calls
     if not unpaired_calls and not unpaired_outputs:
         return copy.deepcopy(history)
     cleaned = []
     for item in history:
         t = item.get("type")
         cid = item.get("call_id")
-        if t == "function_call" and cid in unpaired_calls:
+        if t in _CALL_TO_OUTPUT_TYPE and isinstance(cid, str) and (t, cid) in unpaired_calls:
             continue
-        if t == "function_call_output" and cid in unpaired_outputs:
+        if t in _OUTPUT_TO_CALL_TYPE and isinstance(cid, str) and (_OUTPUT_TO_CALL_TYPE[t], cid) in unpaired_outputs:
             continue
         cleaned.append(copy.deepcopy(item))
     return cleaned
@@ -2074,6 +3240,10 @@ class SwarmSession:
     commands_run: list[dict[str, Any]] = field(default_factory=list)
     input_history: list[dict[str, Any]] = field(default_factory=list)
     cache_endpoint: str | None = None
+    video_registry: dict[str, dict[str, Any]] = field(default_factory=dict)
+    video_execution: str | None = None
+    video_read_fallback: bool = False
+    uploaded_file_ids: list[str] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     last_compacted_at: float | None = None
@@ -2104,6 +3274,10 @@ class SwarmSession:
             "commands_run": list(self.commands_run[-50:]),
             "input_history": self.input_history[:completed_len] if completed_len is not None else self.input_history,
             "cache_endpoint": self.cache_endpoint,
+            "video_registry": copy.deepcopy(self.video_registry),
+            "video_execution": self.video_execution,
+            "video_read_fallback": bool(self.video_read_fallback),
+            "uploaded_file_ids": list(self.uploaded_file_ids),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "last_compacted_at": self.last_compacted_at,
@@ -2114,6 +3288,16 @@ class SwarmSession:
         cap = data.get("max_context_tokens", DEFAULT_MAX_CONTEXT_TOKENS)
         if type(cap) is not int or not MIN_CONTEXT_TOKENS <= cap <= HARD_CONTEXT_TOKENS:
             cap = DEFAULT_MAX_CONTEXT_TOKENS
+        raw_vid_reg = data.get("video_registry")
+        video_registry = (
+            {str(k): copy.deepcopy(v) for k, v in raw_vid_reg.items() if isinstance(k, str) and isinstance(v, dict)}
+            if isinstance(raw_vid_reg, dict)
+            else {}
+        )
+        raw_vid_exec = data.get("video_execution")
+        video_execution = raw_vid_exec if raw_vid_exec in ("client", "server") else None
+        raw_uploads = data.get("uploaded_file_ids")
+        uploaded_file_ids = [x for x in raw_uploads if isinstance(x, str)] if isinstance(raw_uploads, list) else []
         return cls(
             session_id=str(data.get("session_id") or f"{data.get('swarm_id', 'swarm')}-{data.get('member', 'worker')}"),
             swarm_id=str(data.get("swarm_id", "")),
@@ -2139,6 +3323,10 @@ class SwarmSession:
             commands_run=[x for x in data.get("commands_run", []) if isinstance(x, dict)],
             input_history=[x for x in data.get("input_history", []) if isinstance(x, dict)],
             cache_endpoint=data.get("cache_endpoint"),
+            video_registry=video_registry,
+            video_execution=video_execution,
+            video_read_fallback=bool(data.get("video_read_fallback", False)),
+            uploaded_file_ids=uploaded_file_ids,
             created_at=float(data.get("created_at") or time.time()),
             updated_at=float(data.get("updated_at") or time.time()),
             last_compacted_at=data.get("last_compacted_at"),
@@ -2234,6 +3422,8 @@ def _transcript_line(item: dict[str, Any]) -> str:
         return f"call {item.get('call_id')}: {_tool_brief(item)}"
     if kind == "function_call_output":
         return f"result {item.get('call_id')}: {_preview(str(item.get('output', '')), 1500)}"
+    if kind in ("video_metadata_call", "video_metadata_call_output", "video_read_call", "video_read_call_output"):
+        return _video_item_summary(item)
     if kind == "reasoning":
         text = _block_text(item.get("summary"))
         return f"reasoning summary: {text}" if text else ""
@@ -2248,13 +3438,16 @@ def _deterministic_summary(session: SwarmSession, older: list[dict[str, Any]], n
     chunks: list[str] = []
     for item in older:
         role = item.get("role")
+        kind = item.get("type")
         if _is_compacted_chunk(item):
             chunks.append(_preview(_block_text(item.get("content")), 1400))
         elif role in ("user", "assistant", "developer"):
             text = _preview(_block_text(item.get("content")), 1400)
             {"user": goals, "assistant": conclusions, "developer": updates}[role].append(text)
-        elif item.get("type") == "function_call":
+        elif kind == "function_call":
             calls.append(_tool_brief(item))
+        elif kind in ("video_metadata_call", "video_read_call"):
+            calls.append(_video_item_summary(item))
     sections = [
         ("Tasks and inputs", goals[:1] + goals[max(1, len(goals) - 5) :]),
         ("Recent conclusions", conclusions[-5:]),
@@ -2594,6 +3787,21 @@ class WorkspaceToolExecutor:
         self.files_changed: list[str] = []
         self.file_writes = 0
         self.commands_run: list[dict[str, Any]] = []
+        self.pending_media_blocks: list[dict[str, Any]] = []
+
+    def _resolve_regular_file(self, raw_path: str) -> Path:
+        target = self._resolve_path(raw_path)
+        raw_p = Path(raw_path)
+        raw_cand = raw_p if raw_p.is_absolute() else (self.root / raw_p)
+        try:
+            _check_regular_stat(raw_cand.lstat(), raw_cand.name)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"File not found: {raw_path}") from None
+        try:
+            _check_regular_stat(target.lstat(), target.name)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"File not found: {raw_path}") from None
+        return target
 
     def _resolve_path(self, raw_path: str) -> Path:
         if "\x00" in raw_path:
@@ -2676,6 +3884,16 @@ class WorkspaceToolExecutor:
                     str(args.get("cwd", ".")),
                     int(args.get("timeout", 60)),
                 )
+            elif name == "attach_media":
+                result_obj, blocks = self.attach_media(
+                    str(args["path"]),
+                    execution=str(args.get("execution", "auto")),
+                    sample_rate=args.get("sample_rate", 16000),
+                    note=str(args.get("note", "")),
+                )
+                if blocks:
+                    self.pending_media_blocks.extend(blocks)
+                res = dump(result_obj)
             else:
                 res = dump({"error": f"Unknown tool: {name}"})
         except Exception as exc:
@@ -2853,6 +4071,266 @@ class WorkspaceToolExecutor:
         else:
             replaced = 0
         return dump({"ok": True, "path": str(target), "replacements": replaced})
+
+    def attach_media(
+        self,
+        raw_path: str,
+        *,
+        execution: str = "auto",
+        sample_rate: Any = 16000,
+        note: str = "",
+        protocol: str = "openai-responses",
+        session: SwarmSession | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("attach_media requires a non-empty 'path'.")
+        if execution not in ("auto", "client", "server", "compat"):
+            raise ValueError("execution must be one of: auto, client, server, compat.")
+        if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or not 8000 <= sample_rate <= 48000:
+            raise ValueError("sample_rate must be an integer between 8000 and 48000.")
+        clean_note = _clean_text(note, "note", max_len=400) if note else ""
+
+        target = self._resolve_regular_file(raw_path)
+        rel = str(target.relative_to(self.root)).replace("\\", "/")
+        ext = target.suffix.lower()
+
+        if protocol != "openai-responses":
+            return (
+                {
+                    "error": (
+                        f"attach_media native audio/video/image input requires the 'openai-responses' protocol "
+                        f"(current protocol: '{protocol}')."
+                    )
+                },
+                [],
+            )
+
+        # Determine media kind (disambiguate .webm via ffprobe when available)
+        kind = "unknown"
+        webm_probe_meta: dict[str, Any] | None = None
+        if ext in _IMAGE_EXT_MIMES:
+            kind = "image"
+        elif ext == ".webm":
+            try:
+                webm_probe_meta = _probe_video_metadata(target)
+                kind = "video"
+            except Exception:
+                kind = "video" if execution in ("client", "compat") else "audio"
+        elif ext in _VIDEO_EXT_MIMES:
+            kind = "video"
+        elif ext in _AUDIO_EXT_MIMES or ext in _AUDIO_TRANSCODE_EXTS:
+            kind = "audio"
+
+        if kind == "unknown":
+            return (
+                {
+                    "error": (
+                        f"Unsupported media file extension '{ext}'. Supported: "
+                        "images (.png/.jpg/.jpeg/.webp/.gif), "
+                        "audio (.mp3/.wav/.m4a/.webm/.ogg/.pcm/.flac/.aac/.opus), "
+                        "video (.mp4/.mov/.mkv/.webm/.avi/.m4v)."
+                    )
+                },
+                [],
+            )
+
+        if kind == "image":
+            mime = _IMAGE_EXT_MIMES[ext]
+            raw = _read_regular_file_bytes(target, max_bytes=MAX_INLINE_IMAGE_BYTES)
+            if not raw:
+                raise ValueError(f"Image file is empty: {rel}")
+            data_url = _encode_data_url(mime, raw)
+            if len(data_url) > MAX_INLINE_MEDIA_DATA_URL_CHARS:
+                raise ValueError("Image data URL exceeds the 50 MiB limit.")
+            block = {"type": "input_image", "image_url": data_url}
+            res: dict[str, Any] = {
+                "ok": True,
+                "kind": "image",
+                "path": rel,
+                "mime_type": mime,
+                "bytes": len(raw),
+                "execution": "inline",
+            }
+            if clean_note:
+                res["note"] = clean_note
+            return res, [block]
+
+        if kind == "audio":
+            transcoded_bytes: bytes | None = None
+            upload_name = target.name
+            if ext in _AUDIO_TRANSCODE_EXTS:
+                transcoded_bytes, mime, upload_name = _transcode_audio_for_openai(target)
+            else:
+                mime = _AUDIO_EXT_MIMES[ext]
+
+            if execution == "server":
+                if not base_url or not api_key:
+                    raise ValueError("Server file upload requires an active OpenAI Responses base_url and api_key.")
+                uploaded = upload_openai_file(
+                    target,
+                    base_url=base_url,
+                    api_key=api_key,
+                    purpose="user_data",
+                    mime_type=mime,
+                    max_bytes=MAX_AUDIO_UPLOAD_BYTES,
+                    filename=upload_name,
+                    raw_bytes=transcoded_bytes,
+                    logger=self.logger,
+                )
+                file_id = uploaded["id"]
+                if session is not None and file_id not in session.uploaded_file_ids:
+                    session.uploaded_file_ids.append(file_id)
+                block = {"type": "input_audio", "file_id": file_id}
+                if ext == ".pcm":
+                    block["format"] = {"type": "audio/pcm", "sample_rate": sample_rate}
+                file_size = len(transcoded_bytes) if transcoded_bytes is not None else target.stat().st_size
+                res = {
+                    "ok": True,
+                    "kind": "audio",
+                    "path": rel,
+                    "mime_type": mime,
+                    "bytes": file_size,
+                    "execution": "server",
+                    "file_id": file_id,
+                }
+                if ext == ".pcm":
+                    res["sample_rate"] = sample_rate
+                if clean_note:
+                    res["note"] = clean_note
+                return res, [block]
+
+            raw = (
+                transcoded_bytes
+                if transcoded_bytes is not None
+                else _read_regular_file_bytes(target, max_bytes=MAX_INLINE_MEDIA_DATA_URL_CHARS)
+            )
+            if not raw:
+                raise ValueError(f"Audio file is empty: {rel}")
+            data_url = _encode_data_url(mime, raw)
+            if len(data_url) > MAX_INLINE_MEDIA_DATA_URL_CHARS:
+                raise ValueError(
+                    f"Audio inline data URL exceeds OpenAI's 50 MiB limit ({len(data_url)} > {MAX_INLINE_MEDIA_DATA_URL_CHARS} chars). "
+                    "Trim/compress the clip or use execution='server'."
+                )
+            block = {"type": "input_audio", "audio_url": data_url}
+            if ext == ".pcm":
+                block["format"] = {"type": "audio/pcm", "sample_rate": sample_rate}
+            res = {
+                "ok": True,
+                "kind": "audio",
+                "path": rel,
+                "mime_type": mime,
+                "bytes": len(raw),
+                "execution": "inline",
+            }
+            if ext == ".pcm":
+                res["sample_rate"] = sample_rate
+            if clean_note:
+                res["note"] = clean_note
+            return res, [block]
+
+        # kind == "video"
+        if execution == "server":
+            if session is not None and session.video_execution == "client":
+                return (
+                    {
+                        "error": (
+                            "Cannot mix video execution='server' with existing video execution='client' in the same session. "
+                            "OpenAI Responses requires a single video_read execution mode per session."
+                        )
+                    },
+                    [],
+                )
+            if not base_url or not api_key:
+                raise ValueError("Server video upload requires an active OpenAI Responses base_url and api_key.")
+            mime = _VIDEO_EXT_MIMES[ext]
+            uploaded = upload_openai_file(
+                target,
+                base_url=base_url,
+                api_key=api_key,
+                purpose="user_data",
+                mime_type=mime,
+                max_bytes=MAX_VIDEO_UPLOAD_BYTES,
+                logger=self.logger,
+            )
+            file_id = uploaded["id"]
+            if session is not None:
+                if file_id not in session.uploaded_file_ids:
+                    session.uploaded_file_ids.append(file_id)
+                session.video_execution = "server"
+            block = {"type": "input_video_reference", "execution": "server", "file_id": file_id}
+            res = {
+                "ok": True,
+                "kind": "video",
+                "path": rel,
+                "mime_type": mime,
+                "bytes": target.stat().st_size,
+                "execution": "server",
+                "file_id": file_id,
+            }
+            if clean_note:
+                res["note"] = clean_note
+            return res, [block]
+
+        if execution == "compat" or (execution == "auto" and session is not None and session.video_read_fallback):
+            meta = webm_probe_meta or _probe_video_metadata(target)
+            parts = _extract_video_compat_parts(target, meta)
+            n_frames = sum(1 for p in parts if p.get("type") == "input_image")
+            has_audio_part = any(p.get("type") == "input_audio" for p in parts)
+            res = {
+                "ok": True,
+                "kind": "video",
+                "path": rel,
+                "execution": "compat",
+                "metadata": meta,
+                "frames_extracted": n_frames,
+                "audio_included": has_audio_part,
+            }
+            if clean_note:
+                res["note"] = clean_note
+            return res, parts
+
+        # execution in ("client", "auto")
+        if session is not None and session.video_execution == "server":
+            return (
+                {
+                    "error": (
+                        "Cannot mix video execution='client' with existing video execution='server' in the same session. "
+                        "OpenAI Responses requires a single video_read execution mode per session."
+                    )
+                },
+                [],
+            )
+        if not _find_media_binary("ffprobe") or not _find_media_binary("ffmpeg"):
+            raise RuntimeError(
+                "Local ffprobe and ffmpeg binaries are required for client/auto video attachment. "
+                "Install FFmpeg, set PHUKET_FFMPEG_DIR, or use execution='server'."
+            )
+        meta = webm_probe_meta or _probe_video_metadata(target)
+        video_id = f"vid_{uuid.uuid4().hex[:12]}"
+        if session is not None:
+            session.video_registry[video_id] = {
+                "path": str(target),
+                "rel": rel,
+                "execution_requested": execution,
+                "metadata": meta,
+            }
+            session.video_execution = "client"
+        block = {"type": "input_video_reference", "execution": "client", "video_id": video_id}
+        res = {
+            "ok": True,
+            "kind": "video",
+            "path": rel,
+            "execution": "client",
+            "execution_requested": execution,
+            "video_id": video_id,
+            "metadata": meta,
+        }
+        if clean_note:
+            res["note"] = clean_note
+        return res, [block]
 
     def _run_command(self, command: str, raw_cwd: str, timeout: int) -> str:
         work_dir = self._resolve_path(raw_cwd)
@@ -4153,7 +5631,7 @@ class SwarmStore:
 
     def load_session(self, member: str) -> SwarmSession | None:
         path = self.session_path(member)
-        data = _read_json_safe(path, default=None)
+        data = _read_json_safe(path, default=None, max_bytes=MAX_SESSION_JSON_BYTES)
         if not data or not isinstance(data, dict):
             return None
         return SwarmSession.from_dict(data)
@@ -4268,6 +5746,33 @@ def _workspace_tools(enable_compaction: bool) -> list[dict[str, Any]]:
                     "timeout": {"type": "integer", "description": "Timeout in seconds (1-300, default 60)."},
                 },
                 "required": ["command"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "attach_media",
+            "description": (
+                "Attach a workspace image, audio, or video file to the conversation for direct multimodal inspection "
+                "(OpenAI Responses native audio/video with automatic compat fallback)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Media file path relative to the workspace root."},
+                    "execution": {
+                        "type": "string",
+                        "enum": ["auto", "client", "server", "compat"],
+                        "description": "Execution mode (default 'auto'). 'client' registers local video_read; 'server' uploads to /v1/files; 'compat' extracts keyframes and audio.",
+                    },
+                    "sample_rate": {
+                        "type": "integer",
+                        "minimum": 8000,
+                        "maximum": 48000,
+                        "description": "Sample rate in Hz (8000-48000, default 16000) for raw mono s16le .pcm audio only.",
+                    },
+                    "note": {"type": "string", "description": "Optional short label or context for the attached media."},
+                },
+                "required": ["path"],
             },
         },
     ]
@@ -4680,6 +6185,9 @@ class SwarmRuntime:
         # Validate fork source
         fork_source: str | None = None
         forked_history: list[dict[str, Any]] | None = None
+        forked_video_registry: dict[str, dict[str, Any]] = {}
+        forked_video_execution: str | None = None
+        forked_video_fallback: bool = False
         if fork is not None:
             fork = fork.strip()
             if fork == "coordinator":
@@ -4692,6 +6200,9 @@ class SwarmRuntime:
                     raise ValueError(f"Cannot fork from '{fork}': no saved session found.")
                 fork_source = fork
                 forked_history = _strip_unpaired_calls(src_session.input_history)
+                forked_video_registry = copy.deepcopy(src_session.video_registry)
+                forked_video_execution = src_session.video_execution
+                forked_video_fallback = bool(src_session.video_read_fallback)
 
         now = time.time()
         added: list[dict[str, Any]] = []
@@ -4741,6 +6252,9 @@ class SwarmRuntime:
                     protocol=target_profile.protocol,
                     max_context_tokens=min(target_profile.max_context_tokens, cfg.max_context_tokens),
                     input_history=copy.deepcopy(forked_history) if forked_history is not None else [],
+                    video_registry=copy.deepcopy(forked_video_registry),
+                    video_execution=forked_video_execution,
+                    video_read_fallback=forked_video_fallback,
                 )
                 if fork_source and session.input_history:
                     session.input_history.append(
@@ -4933,6 +6447,8 @@ class SwarmRuntime:
                     or session.cache_endpoint not in (None, new_endpoint)
                 ):
                     session.prompt_cache_key = str(uuid.uuid4())
+                if session.cache_endpoint not in (None, new_endpoint):
+                    session.video_read_fallback = False
                 session.cache_endpoint = new_endpoint
                 session.model = new_model
                 session.profile = new_profile.id
@@ -5370,9 +6886,10 @@ class SwarmRuntime:
             )
         else:
             tools_line = (
-                "- Tools available: `list_dir`, `read_file`, `search_files`, `write_file`, `edit_file`, `run_command` (workspace tools), "
+                "- Tools available: `list_dir`, `read_file`, `search_files`, `write_file`, `edit_file`, `run_command`, `attach_media` (workspace tools), "
                 "`post_message`, `read_board`, `swarm_wait`, `swarm` (Swarm coordination tools)"
                 + (", and `compact_context`.\n" if cfg.enable_chunk_compaction else ".\n")
+                + "- Media files: call `attach_media` on workspace audio, video, or image files to inspect or listen to them directly.\n"
             )
             finish_rule = (
                 f"  4. When your assignment is done, post your deliverable with `post_message` starting with `@{parent} [done] <concise result>` "
@@ -5393,6 +6910,81 @@ class SwarmRuntime:
             "  5. If you spawn helpers via `swarm(action='add', ...)`, integrate their results and `kill` them before finishing.\n"
             + custom
         )
+
+    def _fallback_auto_videos_to_compat(
+        self,
+        session: SwarmSession,
+        executor: WorkspaceToolExecutor,
+        logger: Callable[[str], None],
+    ) -> int:
+        """Convert active execution='auto' client input_video_reference blocks to compat keyframes + audio."""
+        auto_video_ids: list[str] = []
+        for item in session.input_history:
+            if item.get("role") != "user" or not isinstance(item.get("content"), list):
+                continue
+            for block in item["content"]:
+                if not isinstance(block, dict) or block.get("type") != "input_video_reference":
+                    continue
+                if block.get("execution") == "server":
+                    return 0
+                vid = block.get("video_id")
+                reg = session.video_registry.get(vid) if isinstance(vid, str) else None
+                if not isinstance(reg, dict) or reg.get("execution_requested") != "auto":
+                    return 0
+                if vid not in auto_video_ids:
+                    auto_video_ids.append(vid)
+
+        if not auto_video_ids:
+            return 0
+
+        compat_map: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+        for vid in auto_video_ids:
+            reg = session.video_registry[vid]
+            raw_ref = str(reg.get("rel") or reg.get("path") or "")
+            target = executor._resolve_regular_file(raw_ref)
+            meta = reg.get("metadata") if isinstance(reg.get("metadata"), dict) else _probe_video_metadata(target)
+            reg["metadata"] = meta
+            parts = _extract_video_compat_parts(target, meta)
+            compat_map[vid] = (str(reg.get("rel") or target.name), parts)
+
+        rewritten = 0
+        for item in session.input_history:
+            if item.get("role") != "user" or not isinstance(item.get("content"), list):
+                continue
+            new_content: list[dict[str, Any]] = []
+            changed = False
+            for block in item["content"]:
+                if (
+                    isinstance(block, dict)
+                    and block.get("type") == "input_video_reference"
+                    and isinstance(block.get("video_id"), str)
+                    and block["video_id"] in compat_map
+                ):
+                    rel, parts = compat_map[block["video_id"]]
+                    new_content.append(
+                        {
+                            "type": "input_text",
+                            "text": (
+                                f"[Auto compat fallback for '{rel}': upstream endpoint rejected native video_read; "
+                                "providing extracted keyframes and audio track instead]"
+                            ),
+                        }
+                    )
+                    new_content.extend(copy.deepcopy(parts))
+                    rewritten += 1
+                    changed = True
+                else:
+                    new_content.append(block)
+            if changed:
+                item["content"] = new_content
+
+        if rewritten > 0:
+            session.video_read_fallback = True
+            session.video_execution = None
+            session.last_input_tokens = 0
+            session.last_input_history_len = 0
+            logger(f"VIDEO FALLBACK converted {rewritten} auto video reference(s) to compat frames+audio")
+        return rewritten
 
     def _run_native_worker_turn(
         self,
@@ -5449,6 +7041,7 @@ class SwarmRuntime:
         endpoint_hash = hashlib.sha256((prof.protocol + "\n" + base_url).encode()).hexdigest()
         if session.cache_endpoint not in (None, endpoint_hash):
             session.prompt_cache_key = str(uuid.uuid4())
+            session.video_read_fallback = False
         session.cache_endpoint = endpoint_hash
 
         dev_prompt = self._build_worker_developer_prompt(store, entry, cfg)
@@ -5499,15 +7092,19 @@ class SwarmRuntime:
                 _check_cancelled()
                 step += 1
 
-                # Auto-compact before LLM call if above trigger threshold; retry once on context length error
+                # Auto-compact before LLM call if above trigger threshold; retry on context length,
+                # non-audio Codex pool route, or unsupported video_read tool (auto-compat fallback).
                 resp: dict[str, Any] | None = None
-                for attempt in range(2):
+                compacted_for_step = False
+                audio_route_retries = 0
+                video_fallback_attempted = False
+                while True:
                     est = estimate_session_context_tokens(session)
                     limit = session.max_context_tokens
-                    if attempt or est >= _compact_trigger_tokens(limit, cfg.compact_trigger_pct) or est > limit:
+                    if est >= _compact_trigger_tokens(limit, cfg.compact_trigger_pct) or est > limit:
                         budget = (
                             min(COMPACT_TAIL_TOKENS // 2, max(0, est - BASE_PROMPT_OVERHEAD_TOKENS) // 2)
-                            if attempt
+                            if compacted_for_step
                             else None
                         )
                         store.backup_session(member)
@@ -5528,11 +7125,19 @@ class SwarmRuntime:
                         session.last_compacted_at = time.time()
                         store.save_session(session)
                     _check_cancelled()
+                    step_tools = list(tools)
+                    if (
+                        session.protocol == "openai-responses"
+                        and session.video_execution in ("client", "server")
+                        and not session.video_read_fallback
+                        and not any(t.get("type") == "video_read" for t in step_tools)
+                    ):
+                        step_tools.append({"type": "video_read", "execution": session.video_execution})
                     pre_step_len = len(session.input_history)
                     try:
                         resp = call_llm_api(
                             input_items=session.input_history,
-                            tools=tools,
+                            tools=step_tools,
                             reasoning_effort=session.reasoning_effort,
                             prompt_cache_key=session.prompt_cache_key,
                             model=session.model,
@@ -5544,9 +7149,53 @@ class SwarmRuntime:
                         )
                         break
                     except _ContextLengthError:
-                        if attempt:
+                        if compacted_for_step:
                             raise
+                        compacted_for_step = True
                         logger(f"STEP {step} context length rejected; compacting and retrying once")
+                        budget = min(COMPACT_TAIL_TOKENS // 2, max(0, est - BASE_PROMPT_OVERHEAD_TOKENS) // 2)
+                        store.backup_session(member)
+                        rebuilt, _ = compact_session_history(
+                            session,
+                            trigger_pct=cfg.compact_trigger_pct,
+                            tail_budget=budget,
+                            use_llm=True,
+                            base_url=base_url,
+                            api_key=api_key,
+                            use_websocket=use_ws,
+                            logger=logger,
+                        )
+                        session.input_history = rebuilt
+                        session.last_input_tokens = 0
+                        session.last_input_history_len = 0
+                        session.compactions += 1
+                        session.last_compacted_at = time.time()
+                        store.save_session(session)
+                    except _AudioUnsupportedRouteError:
+                        if audio_route_retries >= 2:
+                            raise
+                        audio_route_retries += 1
+                        session.prompt_cache_key = str(uuid.uuid4())
+                        store.save_session(session)
+                        logger(
+                            f"STEP {step} upstream route rejected audio input; rotating prompt_cache_key "
+                            f"(retry {audio_route_retries}/2)"
+                        )
+                    except _VideoReadUnsupportedError:
+                        if video_fallback_attempted:
+                            raise
+                        video_fallback_attempted = True
+                        rewritten = self._fallback_auto_videos_to_compat(session, executor, logger)
+                        if not rewritten:
+                            raise RuntimeError(
+                                f"Upstream endpoint rejected tool type 'video_read' and active video used explicit "
+                                f"execution='{session.video_execution or 'client'}' (auto-compat fallback only applies to execution='auto')."
+                            ) from None
+                        store.save_session(session)
+                        logger(
+                            f"STEP {step} upstream rejected video_read; converted {rewritten} auto video(s) "
+                            "to compat frames+audio and retrying"
+                        )
 
                 assert resp is not None
                 _check_cancelled()
@@ -5574,14 +7223,30 @@ class SwarmRuntime:
                 msg_text = _replay_text(resp)
                 if msg_text:
                     session.input_history.append({"role": "assistant", "content": msg_text})
+                # Preserve server-executed video calls/outputs verbatim for stateless replay
+                for item in output_items:
+                    t = item.get("type")
+                    if t in ("video_metadata_call", "video_read_call") and item.get("execution") == "server":
+                        if t != "video_read_call" or item.get("status", "completed") == "completed":
+                            session.input_history.append(copy.deepcopy(item))
+                    elif t in ("video_metadata_call_output", "video_read_call_output") and item.get("execution") == "server":
+                        session.input_history.append(copy.deepcopy(item))
                 _check_cancelled()
 
                 function_calls = [o for o in output_items if o.get("type") == "function_call"]
-                if not function_calls or resp.get("status") == "incomplete":
+                client_video_calls = [
+                    o
+                    for o in output_items
+                    if o.get("type") in ("video_metadata_call", "video_read_call")
+                    and o.get("execution") == "client"
+                    and (o.get("type") != "video_read_call" or o.get("status", "completed") == "completed")
+                ]
+                if not (function_calls or client_video_calls) or resp.get("status") == "incomplete":
                     final_text = msg_text
                     break
 
                 pending_results: list[dict[str, Any]] = []
+                queued_media_content: list[dict[str, Any]] = []
                 round_tools: list[bytes] = []
                 writes_before = executor.file_writes
                 board_activity = False
@@ -5680,6 +7345,11 @@ class SwarmRuntime:
                                     requested_model=res_sw["new_model"],
                                 )
                                 build_api_url(np.base_url, np.protocol, nm)
+                                new_ep = hashlib.sha256((np.protocol + "\n" + np.base_url).encode()).hexdigest()
+                                if session.cache_endpoint not in (None, new_ep):
+                                    session.prompt_cache_key = str(uuid.uuid4())
+                                    session.video_read_fallback = False
+                                session.cache_endpoint = new_ep
                                 api_key = np.api_key
                                 base_url = np.base_url
                                 session.model = nm
@@ -5690,6 +7360,33 @@ class SwarmRuntime:
                             tool_output = dump(res_sw)
                         except Exception as exc:
                             tool_output = dump({"error": r.text(str(exc))})
+                    elif fn_name == "attach_media":
+                        try:
+                            a = parse_tool_arguments(fn_args)
+                            res_media, media_blocks = executor.attach_media(
+                                str(a["path"]),
+                                execution=str(a.get("execution", "auto")),
+                                sample_rate=a.get("sample_rate", 16000),
+                                note=str(a.get("note", "")),
+                                protocol=session.protocol,
+                                session=session,
+                                base_url=base_url,
+                                api_key=api_key,
+                            )
+                            if media_blocks:
+                                rel_label = res_media.get("path") or str(a.get("path", ""))
+                                kind_label = res_media.get("kind", "media")
+                                note_label = f" ({r.text(str(res_media['note']))})" if res_media.get("note") else ""
+                                queued_media_content.append(
+                                    {
+                                        "type": "input_text",
+                                        "text": f"Attached workspace {kind_label} '{rel_label}'{note_label}:",
+                                    }
+                                )
+                                queued_media_content.extend(media_blocks)
+                            tool_output = dump(res_media)
+                        except Exception as exc:
+                            tool_output = dump({"error": r.text(f"{type(exc).__name__}: {exc}")})
                     else:
                         tool_output = executor.execute(fn_name, fn_args)
 
@@ -5706,7 +7403,105 @@ class SwarmRuntime:
                     else:
                         pending_results.append(result_item)
 
+                for vc in client_video_calls:
+                    vc_type = vc.get("type")
+                    if vc_type == "video_metadata_call":
+                        replay_vc = _replay_video_metadata_call(vc)
+                        vc_call_id = replay_vc["call_id"]
+                        session.input_history.append(replay_vc)
+                        video_id = replay_vc.get("video_id")
+                        if cancel_ev.is_set():
+                            meta_out: Any = "Cancelled; video_metadata_call not executed."
+                        else:
+                            reg = session.video_registry.get(video_id) if isinstance(video_id, str) else None
+                            if not isinstance(reg, dict):
+                                meta_out = f"Unknown video_id '{video_id}'. Attach the video with attach_media first."
+                            else:
+                                try:
+                                    target = executor._resolve_regular_file(str(reg.get("rel") or reg.get("path") or ""))
+                                    meta = _probe_video_metadata(target)
+                                    reg["metadata"] = meta
+                                    meta_out = meta
+                                    logger(f"VIDEO METADATA OK video_id={video_id} duration={meta['duration_seconds']}s")
+                                except Exception as exc:
+                                    meta_out = r.text(f"video_metadata_call failed ({type(exc).__name__}): {exc}")[:2000]
+                        session.input_history.append(
+                            {
+                                "type": "video_metadata_call_output",
+                                "call_id": vc_call_id,
+                                "execution": "client",
+                                "output": meta_out,
+                            }
+                        )
+                        out_sig = "ok" if isinstance(meta_out, dict) else f"err:{str(meta_out)[:200]}"
+                        round_tools.append(
+                            _tool_fingerprint(
+                                "video_metadata_call",
+                                {"video_id": video_id, "execution": replay_vc.get("execution")},
+                                out_sig,
+                            )
+                        )
+                    elif vc_type == "video_read_call":
+                        replay_vc = _replay_video_read_call(vc)
+                        vc_call_id = replay_vc["call_id"]
+                        session.input_history.append(replay_vc)
+                        video_id = replay_vc.get("video_id")
+                        if cancel_ev.is_set():
+                            read_out: Any = "Cancelled; video_read_call not executed."
+                        else:
+                            reg = session.video_registry.get(video_id) if isinstance(video_id, str) else None
+                            if not isinstance(reg, dict):
+                                read_out = f"Unknown video_id '{video_id}'. Attach the video with attach_media first."
+                            else:
+                                try:
+                                    target = executor._resolve_regular_file(str(reg.get("rel") or reg.get("path") or ""))
+                                    meta = (
+                                        reg["metadata"]
+                                        if isinstance(reg.get("metadata"), dict)
+                                        else _probe_video_metadata(target)
+                                    )
+                                    reg["metadata"] = meta
+                                    read_out = _decode_video_read_slice(target, meta, replay_vc)
+                                    n_f = len(read_out.get("frames") or []) if isinstance(read_out, dict) else 0
+                                    has_a = isinstance(read_out.get("audio"), dict) if isinstance(read_out, dict) else False
+                                    logger(
+                                        f"VIDEO READ OK video_id={video_id} "
+                                        f"range=[{replay_vc.get('start_seconds')},{replay_vc.get('end_seconds')}) "
+                                        f"frames={n_f} audio={has_a}"
+                                    )
+                                except Exception as exc:
+                                    read_out = r.text(f"video_read_call failed ({type(exc).__name__}): {exc}")[:2000]
+                        session.input_history.append(
+                            {
+                                "type": "video_read_call_output",
+                                "call_id": vc_call_id,
+                                "execution": "client",
+                                "status": "completed",
+                                "output": read_out,
+                            }
+                        )
+                        if isinstance(read_out, dict):
+                            out_sig = f"ok:f={len(read_out.get('frames') or [])}:a={'audio' in read_out}"
+                        else:
+                            out_sig = f"err:{str(read_out)[:200]}"
+                        round_tools.append(
+                            _tool_fingerprint(
+                                "video_read_call",
+                                {
+                                    "video_id": video_id,
+                                    "start_seconds": replay_vc.get("start_seconds"),
+                                    "end_seconds": replay_vc.get("end_seconds"),
+                                    "modalities": replay_vc.get("modalities"),
+                                    "frames": replay_vc.get("frames"),
+                                    "compression": replay_vc.get("compression"),
+                                },
+                                out_sig,
+                            )
+                        )
+
                 session.input_history.extend(pending_results)
+                if queued_media_content:
+                    session.input_history.append({"role": "user", "content": queued_media_content})
                 store.save_session(session)
                 _check_cancelled()
 
