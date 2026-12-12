@@ -31,6 +31,33 @@ import { scrubModelSettings } from './validation.js';
 
 const dirExists = (dir: string) => fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() === true;
 
+function appRootDir() {
+  return path.resolve(import.meta.dirname, import.meta.filename.endsWith('.ts') ? '..' : '../..');
+}
+
+function hasBundledMediaBinary(dir: string) {
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  return (
+    fs.statSync(path.join(dir, `ffmpeg${ext}`), { throwIfNoEntry: false })?.isFile() === true ||
+    fs.statSync(path.join(dir, `ffprobe${ext}`), { throwIfNoEntry: false })?.isFile() === true
+  );
+}
+
+export function detectBundledFfmpegDir(): string | null {
+  const envDir = (process.env.PHUKET_FFMPEG_DIR ?? '').trim();
+  if (envDir && dirExists(envDir) && hasBundledMediaBinary(envDir)) return path.resolve(envDir);
+  const root = appRootDir();
+  const osTag = process.platform === 'win32' ? 'win' : process.platform === 'darwin' ? 'mac' : process.platform;
+  const candidates = [
+    path.join(path.dirname(root), 'bin'),
+    path.join(root, 'vendor', 'ffmpeg', `${osTag}-${process.arch}`),
+  ];
+  for (const dir of candidates) {
+    if (dirExists(dir) && hasBundledMediaBinary(dir)) return path.resolve(dir);
+  }
+  return null;
+}
+
 const cliCommands: Record<Exclude<SwarmRuntimeType, 'native'>, string> = {
   codex: 'codex',
   'claude-code': 'claude',
@@ -113,6 +140,8 @@ export function renderSwarmConfigFile(c: StoredSwarmConfig, masked = false, keys
     return { ...(masked ? publicStrings(fields, keys) : fields), api_key: masked ? '[REDACTED]' : p.apiKey };
   });
 
+  const ffmpegDir = detectBundledFfmpegDir();
+
   return jsonText({
     version: SWARM_VERSION,
     default_profile: effectiveDefault,
@@ -128,6 +157,7 @@ export function renderSwarmConfigFile(c: StoredSwarmConfig, masked = false, keys
     compact_trigger_pct: c.compactTriggerPct,
     compact_keep_recent_groups: c.compactKeepRecentGroups,
     custom_instructions: swarmPublicText(scrub(c.customInstructions ?? '', keys)),
+    ...(ffmpegDir ? { ffmpeg_dir: masked ? scrub(ffmpegDir, keys) : ffmpegDir } : {}),
     profiles,
   });
 }

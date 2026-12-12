@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive unit tests for Phuket Swarm v2.0.2 (pure Python 3.10+ stdlib).
+"""Comprehensive unit tests for Phuket Swarm v2.0.3 (pure Python 3.10+ stdlib).
 
 Run with:
     python -I -S -B -m unittest discover -s swarm -p "test_*.py" -v
@@ -258,7 +258,7 @@ def _basic_config(base_url: str, *, openai_websocket: bool = True, extra_profile
     if extra_profiles:
         profiles.extend(extra_profiles)
     return {
-        "version": "2.0.2",
+        "version": "2.0.3",
         "default_profile": "default",
         "default_runtime": "native",
         "default_workspace_mode": "inherit",
@@ -448,7 +448,7 @@ class TestMcpProtocolAndStdio(unittest.TestCase):
             self.assertEqual(proc.returncode, 0)
             by_id = {r["id"]: r for r in replies}
             init_res = by_id[1]["result"]
-            self.assertEqual(init_res["serverInfo"], {"name": "phuket-swarm", "version": "2.0.2"})
+            self.assertEqual(init_res["serverInfo"], {"name": "phuket-swarm", "version": "2.0.3"})
             self.assertIn("watch_command", init_res["instructions"])
             self.assertNotIn("sk-test-secret", json.dumps(init_res))
 
@@ -1413,7 +1413,10 @@ class TestExternalCliConfigInjection(unittest.TestCase):
                     redactor=cfg.redactor(),
                 )
                 default_model_plugin = next(p for p in dsh_overlay if p.get("id") == "agent-default-model")
-                self.assertEqual(default_model_plugin["config"]["reasoningEffort"], "persistent")
+                # DSH tops out at "max": persistent rides the max level with its own wire value.
+                self.assertEqual(default_model_plugin["config"]["reasoningEffort"], "max")
+                dsh_model = dsh_overlay[0]["config"]["providers"][engine._DSH_PROVIDER]["models"][0]
+                self.assertEqual(dsh_model["reasoningEfforts"]["max"], "persistent")
         finally:
             srv.close()
 
@@ -1591,6 +1594,64 @@ class TestNativeMediaAudioAndVideo(unittest.TestCase):
                     os.environ.pop("PHUKET_FFMPEG_DIR", None)
                 else:
                     os.environ["PHUKET_FFMPEG_DIR"] = prev_env
+
+            # Test swarm.json ffmpeg_dir discovery BEFORE system PATH
+            cfg_ff_dir = root / "cfg_ff"
+            cfg_ff_dir.mkdir(parents=True)
+            cfg_fake_bin = cfg_ff_dir / exe_name
+            cfg_fake_bin.write_bytes(b"stub-cfg")
+            if os.name != "nt":
+                cfg_fake_bin.chmod(0o755)
+            cfg_file = root / "ff_swarm.json"
+            cfg_file.write_text(json.dumps({"ffmpeg_dir": str(cfg_ff_dir), "profiles": []}), encoding="utf-8")
+            prev_cfg_env = os.environ.get("SWARM_CONFIG_FILE")
+            prev_ff_env = os.environ.pop("PHUKET_FFMPEG_DIR", None)
+            try:
+                os.environ["SWARM_CONFIG_FILE"] = str(cfg_file)
+                self.assertEqual(Path(engine._find_media_binary("ffmpeg") or "").resolve(), cfg_fake_bin.resolve())
+            finally:
+                if prev_cfg_env is None:
+                    os.environ.pop("SWARM_CONFIG_FILE", None)
+                else:
+                    os.environ["SWARM_CONFIG_FILE"] = prev_cfg_env
+                if prev_ff_env is not None:
+                    os.environ["PHUKET_FFMPEG_DIR"] = prev_ff_env
+
+            # Test packaged <resources>/bin and dev vendor/ffmpeg/<os>-<arch> priority BEFORE system PATH
+            pkg_root = root / "pkg_resources"
+            pkg_bin = pkg_root / "bin"
+            pkg_bin.mkdir(parents=True)
+            pkg_fake = pkg_bin / exe_name
+            pkg_fake.write_bytes(b"stub-pkg")
+            if os.name != "nt":
+                pkg_fake.chmod(0o755)
+            orig_script_dir = engine.SCRIPT_DIR
+            prev_ff_env2 = os.environ.pop("PHUKET_FFMPEG_DIR", None)
+            prev_cfg_env2 = os.environ.get("SWARM_CONFIG_FILE")
+            try:
+                os.environ["SWARM_CONFIG_FILE"] = str(root / "nonexistent_swarm.json")
+                engine.SCRIPT_DIR = pkg_root / "app" / "swarm"
+                self.assertEqual(Path(engine._find_media_binary("ffmpeg") or "").resolve(), pkg_fake.resolve())
+                # Also verify dev vendor/ffmpeg/<os>-<arch> priority when packaged bin is absent
+                pkg_fake.unlink()
+                arch_raw = engine.platform.machine().lower()
+                arch_tag = "x64" if arch_raw in ("amd64", "x86_64", "x64") else ("arm64" if arch_raw in ("arm64", "aarch64") else arch_raw)
+                os_tag = "win" if os.name == "nt" else ("mac" if sys.platform == "darwin" else sys.platform)
+                vendor_dir = pkg_root / "app" / "vendor" / "ffmpeg" / f"{os_tag}-{arch_tag}"
+                vendor_dir.mkdir(parents=True)
+                vendor_fake = vendor_dir / exe_name
+                vendor_fake.write_bytes(b"stub-vendor")
+                if os.name != "nt":
+                    vendor_fake.chmod(0o755)
+                self.assertEqual(Path(engine._find_media_binary("ffmpeg") or "").resolve(), vendor_fake.resolve())
+            finally:
+                engine.SCRIPT_DIR = orig_script_dir
+                if prev_cfg_env2 is None:
+                    os.environ.pop("SWARM_CONFIG_FILE", None)
+                else:
+                    os.environ["SWARM_CONFIG_FILE"] = prev_cfg_env2
+                if prev_ff_env2 is not None:
+                    os.environ["PHUKET_FFMPEG_DIR"] = prev_ff_env2
 
             av_mp4 = root / "av.mp4"
             silent_mp4 = root / "silent.mp4"
@@ -1776,7 +1837,7 @@ class TestNativeMediaAudioAndVideo(unittest.TestCase):
                 self.assertEqual(blk_pcm[0]["format"], {"type": "audio/pcm", "sample_rate": 24000})
                 self.assertTrue(blk_pcm[0]["audio_url"].startswith("data:audio/pcm;base64,"))
 
-                # Transcodable audio (.flac -> MP3/WAV via local ffmpeg)
+                # Transcodable audio (.flac & .wma -> MP3/WAV via local ffmpeg)
                 if ffmpeg_exe:
                     flac_file = ws / "tone.flac"
                     rc_fl, _, _ = engine._run_media_subprocess(
@@ -1798,10 +1859,203 @@ class TestNativeMediaAudioAndVideo(unittest.TestCase):
                     self.assertEqual(rc_fl, 0)
                     res_flac, blk_flac = executor.attach_media("tone.flac", session=session)
                     self.assertTrue(res_flac["ok"])
+                    self.assertTrue(res_flac.get("transcoded"))
                     self.assertEqual(blk_flac[0]["type"], "input_audio")
                     self.assertTrue(
                         blk_flac[0]["audio_url"].startswith(("data:audio/mpeg;base64,", "data:audio/wav;base64,"))
                     )
+
+                    # .wma in _AUDIO_TRANSCODE_EXTS
+                    self.assertIn(".wma", engine._AUDIO_TRANSCODE_EXTS)
+                    wma_file = ws / "tone.wma"
+                    rc_wma, _, _ = engine._run_media_subprocess(
+                        [
+                            ffmpeg_exe,
+                            "-v",
+                            "error",
+                            "-y",
+                            "-f",
+                            "lavfi",
+                            "-i",
+                            "sine=frequency=440:sample_rate=16000:duration=0.4",
+                            "-c:a",
+                            "wmav2",
+                            str(wma_file),
+                        ],
+                        timeout=20,
+                    )
+                    self.assertEqual(rc_wma, 0)
+                    res_wma, blk_wma = executor.attach_media("tone.wma", session=session)
+                    self.assertTrue(res_wma["ok"])
+                    self.assertTrue(res_wma.get("transcoded"))
+                    self.assertEqual(blk_wma[0]["type"], "input_audio")
+                    self.assertTrue(blk_wma[0]["audio_url"].startswith("data:audio/mpeg;base64,"))
+
+                    # Audio-only .webm vs Video .webm disambiguation via ffprobe
+                    audio_webm = ws / "voice.webm"
+                    rc_aw, _, _ = engine._run_media_subprocess(
+                        [
+                            ffmpeg_exe,
+                            "-v",
+                            "error",
+                            "-y",
+                            "-f",
+                            "lavfi",
+                            "-i",
+                            "sine=frequency=520:sample_rate=48000:duration=0.5",
+                            "-c:a",
+                            "libopus",
+                            str(audio_webm),
+                        ],
+                        timeout=20,
+                    )
+                    self.assertEqual(rc_aw, 0)
+                    res_aw, blk_aw = executor.attach_media("voice.webm", execution="auto", session=session)
+                    self.assertTrue(res_aw["ok"])
+                    self.assertEqual(res_aw["kind"], "audio")
+                    self.assertEqual(res_aw["mime_type"], "audio/webm")
+                    self.assertEqual(blk_aw[0]["type"], "input_audio")
+                    self.assertTrue(blk_aw[0]["audio_url"].startswith("data:audio/webm;base64,"))
+
+                    video_webm = ws / "clip.webm"
+                    rc_vw, _, _ = engine._run_media_subprocess(
+                        [
+                            ffmpeg_exe,
+                            "-v",
+                            "error",
+                            "-y",
+                            "-f",
+                            "lavfi",
+                            "-i",
+                            "color=c=green:s=160x90:r=10:d=0.6",
+                            "-f",
+                            "lavfi",
+                            "-i",
+                            "sine=frequency=440:sample_rate=48000:duration=0.6",
+                            "-c:v",
+                            "libvpx",
+                            "-c:a",
+                            "libopus",
+                            "-shortest",
+                            str(video_webm),
+                        ],
+                        timeout=30,
+                    )
+                    self.assertEqual(rc_vw, 0)
+                    webm_sess = engine.SwarmSession(
+                        session_id="s_webm",
+                        swarm_id="sw1",
+                        member="m_webm",
+                        cwd=str(ws),
+                        mode="readonly",
+                        reasoning_effort="max",
+                        model="gpt-6.3-astra",
+                        profile="default",
+                        protocol="openai-responses",
+                    )
+                    res_vw, blk_vw = executor.attach_media("clip.webm", execution="auto", session=webm_sess)
+                    self.assertTrue(res_vw["ok"])
+                    self.assertEqual(res_vw["kind"], "video")
+                    self.assertEqual(res_vw["execution"], "client")
+                    self.assertEqual(blk_vw[0]["type"], "input_video_reference")
+                    self.assertEqual(blk_vw[0]["execution"], "client")
+
+                    # Oversized inline WAV (> MAX_INLINE_AUDIO_RAW_BYTES) auto-compresses via 64k MP3 (-vn -ac 1 -ar 16000 -b:a 64k -t 1195)
+                    big_wav = ws / "big.wav"
+                    rc_bw, _, _ = engine._run_media_subprocess(
+                        [
+                            ffmpeg_exe,
+                            "-v",
+                            "error",
+                            "-y",
+                            "-f",
+                            "lavfi",
+                            "-i",
+                            "sine=frequency=440:sample_rate=16000:duration=2.0",
+                            "-c:a",
+                            "pcm_s16le",
+                            str(big_wav),
+                        ],
+                        timeout=20,
+                    )
+                    self.assertEqual(rc_bw, 0)
+                    raw_wav_bytes = big_wav.stat().st_size
+                    self.assertGreater(raw_wav_bytes, 30000)
+
+                    captured_transcode_argvs: list[list[str]] = []
+                    orig_run_sub = engine._run_media_subprocess
+
+                    def spy_transcode(argv: list[str], *, timeout: int):
+                        captured_transcode_argvs.append(list(argv))
+                        return orig_run_sub(argv, timeout=timeout)
+
+                    orig_raw_cap = engine.MAX_INLINE_AUDIO_RAW_BYTES
+                    engine.MAX_INLINE_AUDIO_RAW_BYTES = 1024
+                    engine._run_media_subprocess = spy_transcode
+                    try:
+                        res_big, blk_big = executor.attach_media("big.wav", session=session)
+                    finally:
+                        engine.MAX_INLINE_AUDIO_RAW_BYTES = orig_raw_cap
+                        engine._run_media_subprocess = orig_run_sub
+                    self.assertTrue(res_big["ok"])
+                    self.assertTrue(res_big.get("transcoded"))
+                    self.assertEqual(res_big["mime_type"], "audio/mpeg")
+                    self.assertLess(res_big["bytes"], raw_wav_bytes)
+                    self.assertTrue(blk_big[0]["audio_url"].startswith("data:audio/mpeg;base64,"))
+                    ff_cmds = [a for a in captured_transcode_argvs if "-b:a" in a]
+                    self.assertTrue(ff_cmds, msg=captured_transcode_argvs)
+                    self.assertIn("-vn", ff_cmds[0])
+                    self.assertIn("-ac", ff_cmds[0])
+                    self.assertEqual(ff_cmds[0][ff_cmds[0].index("-ac") + 1], "1")
+                    self.assertEqual(ff_cmds[0][ff_cmds[0].index("-ar") + 1], "16000")
+                    self.assertEqual(ff_cmds[0][ff_cmds[0].index("-b:a") + 1], "64k")
+                    self.assertEqual(ff_cmds[0][ff_cmds[0].index("-t") + 1], "1195")
+
+                    # Verify 32k step-down fallback when 64k exceeds MAX_INLINE_MEDIA_DATA_URL_CHARS
+                    captured_stepdown: list[list[str]] = []
+
+                    def spy_stepdown(argv: list[str], *, timeout: int):
+                        captured_stepdown.append(list(argv))
+                        return orig_run_sub(argv, timeout=timeout)
+
+                    mp3_64k_len = len(blk_big[0]["audio_url"])
+                    orig_url_cap = engine.MAX_INLINE_MEDIA_DATA_URL_CHARS
+                    # Cap strictly below the 64k MP3 data URL length but comfortably above 32k MP3 data URL length
+                    engine.MAX_INLINE_MEDIA_DATA_URL_CHARS = mp3_64k_len - 500
+                    engine._run_media_subprocess = spy_stepdown
+                    try:
+                        res_step, blk_step = executor.attach_media("big.wav", session=session)
+                    finally:
+                        engine.MAX_INLINE_MEDIA_DATA_URL_CHARS = orig_url_cap
+                        engine._run_media_subprocess = orig_run_sub
+                    self.assertTrue(res_step["ok"])
+                    self.assertTrue(res_step.get("transcoded"))
+                    self.assertLess(len(blk_step[0]["audio_url"]), mp3_64k_len)
+                    bitrates_tried = [a[a.index("-b:a") + 1] for a in captured_stepdown if "-b:a" in a]
+                    self.assertEqual(bitrates_tried, ["64k", "32k"])
+
+                    # Long inline audio (> 1195s reported by ffprobe) triggers auto-transcode with -t 1195
+                    captured_long: list[list[str]] = []
+
+                    def spy_long(argv: list[str], *, timeout: int):
+                        captured_long.append(list(argv))
+                        return orig_run_sub(argv, timeout=timeout)
+
+                    orig_probe_dur = engine._probe_audio_duration
+                    engine._probe_audio_duration = lambda _p: 1500.0
+                    engine._run_media_subprocess = spy_long
+                    try:
+                        res_long, blk_long = executor.attach_media("big.wav", session=session)
+                    finally:
+                        engine._probe_audio_duration = orig_probe_dur
+                        engine._run_media_subprocess = orig_run_sub
+                    self.assertTrue(res_long["ok"])
+                    self.assertTrue(res_long.get("transcoded"))
+                    self.assertEqual(res_long["mime_type"], "audio/mpeg")
+                    self.assertTrue(blk_long[0]["audio_url"].startswith("data:audio/mpeg;base64,"))
+                    long_ff = [a for a in captured_long if "-t" in a]
+                    self.assertTrue(long_ff)
+                    self.assertEqual(long_ff[0][long_ff[0].index("-t") + 1], "1195")
 
                 # Audio server upload via POST /v1/files
                 res_srv_aud, blk_srv_aud = executor.attach_media(
@@ -1904,6 +2158,39 @@ class TestNativeMediaAudioAndVideo(unittest.TestCase):
                     self.assertEqual(res_compat["execution"], "compat")
                     self.assertTrue(any(b.get("type") == "input_image" for b in blk_compat))
                     self.assertTrue(any(b.get("type") == "input_audio" for b in blk_compat))
+
+                # Video execution="auto" falls back to pure native "server" via /v1/files when local ffprobe/ffmpeg are unavailable
+                session_no_ff = engine.SwarmSession(
+                    session_id="s_noff",
+                    swarm_id="sw1",
+                    member="m_noff",
+                    cwd=str(ws),
+                    mode="readonly",
+                    reasoning_effort="max",
+                    model="gpt-6.3-astra",
+                    profile="default",
+                    protocol="openai-responses",
+                )
+                orig_find = engine._find_media_binary
+                engine._find_media_binary = lambda _name, **_kw: None
+                try:
+                    res_auto_srv, blk_auto_srv = executor.attach_media(
+                        "clip.mp4",
+                        execution="auto",
+                        session=session_no_ff,
+                        base_url=srv.base_url,
+                        api_key=secret_key,
+                    )
+                finally:
+                    engine._find_media_binary = orig_find
+                self.assertTrue(res_auto_srv["ok"])
+                self.assertEqual(res_auto_srv["execution"], "server")
+                self.assertEqual(res_auto_srv["execution_requested"], "auto")
+                self.assertEqual(session_no_ff.video_execution, "server")
+                self.assertEqual(
+                    blk_auto_srv,
+                    [{"type": "input_video_reference", "execution": "server", "file_id": res_auto_srv["file_id"]}],
+                )
 
                 # Secret-redacted Files API error handling & echo guard
                 srv_err = _LocalFilesAndResponsesServer(
@@ -2107,25 +2394,25 @@ class TestNativeMediaAudioAndVideo(unittest.TestCase):
         finally:
             srv.close()
 
-    def test_native_worker_auto_video_fallback_and_audio_route_rotation(self) -> None:
+    def test_native_worker_pure_official_auto_video_error_and_explicit_compat_with_audio_rotation(self) -> None:
         ffmpeg_exe = engine._find_media_binary("ffmpeg")
         ffprobe_exe = engine._find_media_binary("ffprobe")
         if not ffmpeg_exe or not ffprobe_exe:
             self.skipTest("Local ffmpeg/ffprobe not installed")
 
-        # Part A: auto video -> HTTP 400 Unsupported tool type: video_read -> auto-compat -> SSE Audio unsupported -> rotate key -> OK!
-        seen_calls: list[tuple[dict[str, Any], dict[str, str]]] = []
-        phase = {"n": 0}
+        # Part A: execution="auto" strictly follows pure official native video_read — must NOT silently downgrade to
+        # keyframes on HTTP 400 "Unsupported tool type: video_read"; it must surface the clear upstream error!
+        auto_seen_calls: list[dict[str, Any]] = []
+        auto_phase = {"n": 0}
 
-        def http_handler(_path: str, req_obj: dict[str, Any], headers: dict[str, str]):
-            seen_calls.append((req_obj, headers))
-            phase["n"] += 1
-            n = phase["n"]
-            if n == 1:
+        def auto_http_handler(_path: str, req_obj: dict[str, Any], _headers: dict[str, str]):
+            auto_seen_calls.append(req_obj)
+            auto_phase["n"] += 1
+            if auto_phase["n"] == 1:
                 ev = {
                     "type": "response.completed",
                     "response": {
-                        "id": "r1",
+                        "id": "r_auto_1",
                         "status": "completed",
                         "output": [
                             {
@@ -2139,16 +2426,80 @@ class TestNativeMediaAudioAndVideo(unittest.TestCase):
                     },
                 }
                 return 200, "text/event-stream", f"event: response.completed\ndata: {json.dumps(ev)}\n\n".encode("utf-8")
+            err = {"error": {"message": "Unsupported tool type: video_read", "type": "invalid_request_error"}}
+            return 400, "application/json", json.dumps(err).encode("utf-8")
+
+        srv_auto = LocalResponsesWsServer(handler=lambda r, h: [], reject_ws_status=404, http_handler=auto_http_handler)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ws = root / "ws"
+                ws.mkdir()
+                _generate_synthetic_test_video(ffmpeg_exe, ws / "clip.mp4", with_audio=True, duration=1.5)
+                cfg_path = _write_swarm_config(root / "swarm.json", _basic_config(srv_auto.base_url, openai_websocket=False))
+                rt = engine.SwarmRuntime(state_dir=root / "state", config_path=cfg_path)
+                try:
+                    rt.add_members(
+                        swarm_id="pure-auto-sw",
+                        caller="coordinator",
+                        name="auto-worker",
+                        brief="Inspect clip.mp4 with auto mode",
+                        runtime="native",
+                        cwd=str(ws),
+                    )
+                    store = rt.store("pure-auto-sw")
+                    ok = _wait_until(lambda: store.get_roster().get("auto-worker", {}).get("state") == "stopped", timeout=15.0)
+                    self.assertTrue(ok, msg=f"Roster: {store.get_roster()}")
+                    # Exactly 2 calls: attach_media + native video_read attempt (no silent retry with compat keyframes!)
+                    self.assertEqual(len(auto_seen_calls), 2)
+                    self.assertTrue(any(t.get("type") == "video_read" for t in auto_seen_calls[1].get("tools", [])))
+                    err_txt = store.get_roster()["auto-worker"].get("error") or ""
+                    self.assertIn("video_read", err_txt)
+                    self.assertIn("execution='client'", err_txt)
+                    self.assertIn("execution='compat'", err_txt)
+                    saved_auto = store.load_session("auto-worker")
+                    self.assertIsNotNone(saved_auto)
+                    assert saved_auto is not None
+                    self.assertFalse(saved_auto.video_read_fallback)
+                    self.assertEqual(saved_auto.video_execution, "client")
+                finally:
+                    rt.shutdown()
+        finally:
+            srv_auto.close()
+
+        # Part B: explicit execution="compat" opt-in extracts keyframes + native audio AND rotates prompt_cache_key on
+        # SSE "Audio input is not supported by this model." route error!
+        seen_calls: list[tuple[dict[str, Any], dict[str, str]]] = []
+        phase = {"n": 0}
+
+        def compat_http_handler(_path: str, req_obj: dict[str, Any], headers: dict[str, str]):
+            seen_calls.append((req_obj, headers))
+            phase["n"] += 1
+            n = phase["n"]
+            if n == 1:
+                ev = {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "rc1",
+                        "status": "completed",
+                        "output": [
+                            {
+                                "type": "function_call",
+                                "call_id": "call_compat_vid",
+                                "name": "attach_media",
+                                "arguments": json.dumps({"path": "clip.mp4", "execution": "compat"}),
+                            }
+                        ],
+                        "usage": {"input_tokens": 50, "output_tokens": 10},
+                    },
+                }
+                return 200, "text/event-stream", f"event: response.completed\ndata: {json.dumps(ev)}\n\n".encode("utf-8")
             if n == 2:
-                # Reject native video_read just like Pro 500 Codex OAuth relay
-                err = {"error": {"message": "Unsupported tool type: video_read", "type": "invalid_request_error"}}
-                return 400, "application/json", json.dumps(err).encode("utf-8")
-            if n == 3:
                 # Reject audio on this sticky route via SSE response.failed
                 fail_ev = {
                     "type": "response.failed",
                     "response": {
-                        "id": "r3",
+                        "id": "rc2",
                         "status": "failed",
                         "error": {"code": "invalid_value", "message": "Audio input is not supported by this model."},
                     },
@@ -2157,13 +2508,13 @@ class TestNativeMediaAudioAndVideo(unittest.TestCase):
             ok_ev = {
                 "type": "response.completed",
                 "response": {
-                    "id": "r4",
+                    "id": "rc3",
                     "status": "completed",
                     "output": [
                         {
                             "type": "message",
                             "role": "assistant",
-                            "content": [{"type": "output_text", "text": "Fallback compat frames + rotated audio route succeeded."}],
+                            "content": [{"type": "output_text", "text": "Explicit compat frames + rotated audio route succeeded."}],
                         }
                     ],
                     "usage": {"input_tokens": 120, "output_tokens": 18},
@@ -2171,7 +2522,7 @@ class TestNativeMediaAudioAndVideo(unittest.TestCase):
             }
             return 200, "text/event-stream", f"event: response.completed\ndata: {json.dumps(ok_ev)}\n\n".encode("utf-8")
 
-        srv = LocalResponsesWsServer(handler=lambda r, h: [], reject_ws_status=404, http_handler=http_handler)
+        srv = LocalResponsesWsServer(handler=lambda r, h: [], reject_ws_status=404, http_handler=compat_http_handler)
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
@@ -2183,51 +2534,42 @@ class TestNativeMediaAudioAndVideo(unittest.TestCase):
                 rt = engine.SwarmRuntime(state_dir=state_dir, config_path=cfg_path)
                 try:
                     rt.add_members(
-                        swarm_id="fallback-sw",
+                        swarm_id="compat-sw",
                         caller="coordinator",
-                        name="auto-worker",
-                        brief="Inspect clip.mp4 with auto mode",
+                        name="compat-worker",
+                        brief="Inspect clip.mp4 with explicit compat mode",
                         runtime="native",
                         cwd=str(ws),
                     )
-                    store = rt.store("fallback-sw")
-                    ok = _wait_until(lambda: store.get_roster().get("auto-worker", {}).get("state") == "waiting", timeout=20.0)
+                    store = rt.store("compat-sw")
+                    ok = _wait_until(lambda: store.get_roster().get("compat-worker", {}).get("state") == "waiting", timeout=20.0)
                     self.assertTrue(ok, msg=f"Roster: {store.get_roster()}")
-                    self.assertEqual(len(seen_calls), 4)
+                    self.assertEqual(len(seen_calls), 3)
 
-                    # Call 2 had video_read + input_video_reference
-                    req2 = seen_calls[1][0]
-                    self.assertTrue(any(t.get("type") == "video_read" for t in req2.get("tools", [])))
-
-                    # Call 3 omitted video_read and converted input_video_reference -> input_image + input_audio
-                    req3, hdr3 = seen_calls[2]
-                    self.assertFalse(any(t.get("type") == "video_read" for t in req3.get("tools", [])))
-                    user_blocks_3 = [
+                    # Call 2 omitted video_read and sent input_image + input_audio from explicit execution="compat"
+                    req2, hdr2 = seen_calls[1]
+                    self.assertFalse(any(t.get("type") == "video_read" for t in req2.get("tools", [])))
+                    user_blocks_2 = [
                         b
-                        for item in req3.get("input", [])
+                        for item in req2.get("input", [])
                         if item.get("role") == "user" and isinstance(item.get("content"), list)
                         for b in item["content"]
                         if isinstance(b, dict)
                     ]
-                    self.assertFalse(any(b.get("type") == "input_video_reference" for b in user_blocks_3))
-                    self.assertTrue(any(b.get("type") == "input_image" for b in user_blocks_3))
-                    self.assertTrue(any(b.get("type") == "input_audio" for b in user_blocks_3))
+                    self.assertFalse(any(b.get("type") == "input_video_reference" for b in user_blocks_2))
+                    self.assertTrue(any(b.get("type") == "input_image" for b in user_blocks_2))
+                    self.assertTrue(any(b.get("type") == "input_audio" for b in user_blocks_2))
 
-                    # Call 4 rotated prompt_cache_key & session_id header after AudioUnsupportedRouteError
-                    req4, hdr4 = seen_calls[3]
-                    self.assertNotEqual(req3.get("prompt_cache_key"), req4.get("prompt_cache_key"))
-                    self.assertNotEqual(hdr3.get("session_id"), hdr4.get("session_id"))
-
-                    saved = store.load_session("auto-worker")
-                    self.assertIsNotNone(saved)
-                    assert saved is not None
-                    self.assertTrue(saved.video_read_fallback)
+                    # Call 3 rotated prompt_cache_key & session_id header after AudioUnsupportedRouteError
+                    req3, hdr3 = seen_calls[2]
+                    self.assertNotEqual(req2.get("prompt_cache_key"), req3.get("prompt_cache_key"))
+                    self.assertNotEqual(hdr2.get("session_id"), hdr3.get("session_id"))
                 finally:
                     rt.shutdown()
         finally:
             srv.close()
 
-        # Part B: explicit execution="client" must NOT silently fall back on Unsupported tool type: video_read
+        # Part C: explicit execution="client" also surfaces clear error without silent downgrade
         explicit_calls = {"n": 0}
 
         def explicit_http_handler(_path: str, _req_obj: dict[str, Any], _headers: dict[str, str]):
@@ -2474,6 +2816,440 @@ class TestNativeMediaAudioAndVideo(unittest.TestCase):
         self.assertEqual(roundtripped.video_execution, "client")
         self.assertTrue(roundtripped.video_read_fallback)
         self.assertEqual(roundtripped.uploaded_file_ids, ["file-123"])
+
+
+class TestProductionRuntimeFixes(unittest.TestCase):
+    """Regression tests: DSH reasoningEfforts, Codex sandbox/argv, lock re-entrancy, add_members I/O."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve()
+        self.state_dir = self.root / "state"
+        self.ws = self.root / "ws"
+        self.ws.mkdir()
+        (self.ws / "app.txt").write_text("v1\n", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _completed_handler(_req: dict[str, Any], _headers: dict[str, str]) -> list[dict[str, Any]]:
+        return [
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "r_fix",
+                    "status": "completed",
+                    "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}],
+                    "usage": {"input_tokens": 5, "output_tokens": 2},
+                },
+            }
+        ]
+
+    # -- Bug #1: deepseek-harness reasoningEfforts -------------------------------------------------
+    def test_dsh_overlay_declares_reasoning_efforts(self) -> None:
+        cfg = engine.parse_config_dict(_basic_config("https://api.example.com/v1"))
+        mcp_spec = {"command": "python", "args": ["server.py"], "env": {"SWARM_MEMBER": "w1"}}
+        cases = {
+            "max": ("max", "max"),
+            "xhigh": ("xhigh", "max"),
+            "medium": ("medium", "max"),
+            "ultra": ("max", "ultra"),
+            "persistent": ("max", "persistent"),
+            "none": (None, "max"),
+            "": (None, "max"),
+        }
+        for effort, (want_default, want_max_wire) in cases.items():
+            with self.subTest(effort=effort):
+                overlay, _ = engine.build_dsh_overlay(
+                    profile=cfg.profiles["deepseek-1017"],
+                    model="deepseek-v4.1-flash",
+                    effort=effort,
+                    mcp_spec=mcp_spec,
+                    redactor=cfg.redactor(),
+                )
+                model_entry = overlay[0]["config"]["providers"][engine._DSH_PROVIDER]["models"][0]
+                self.assertEqual(
+                    model_entry["reasoningEfforts"],
+                    {"off": None, "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": want_max_wire},
+                )
+                default_cfg = overlay[1]["config"]
+                if want_default is None:
+                    self.assertNotIn("reasoningEffort", default_cfg)
+                else:
+                    self.assertEqual(default_cfg["reasoningEffort"], want_default)
+                    self.assertIn(default_cfg["reasoningEffort"], model_entry["reasoningEfforts"])
+
+    # -- Bug #2: codex sandbox + argv ----------------------------------------------------------------
+    def test_codex_sandbox_mode_windows_vs_posix(self) -> None:
+        self.assertEqual(engine._codex_sandbox_mode("edit", windows=True), "danger-full-access")
+        self.assertEqual(engine._codex_sandbox_mode("readonly", windows=True), "danger-full-access")
+        self.assertEqual(engine._codex_sandbox_mode("edit", windows=False), "workspace-write")
+        self.assertEqual(engine._codex_sandbox_mode("readonly", windows=False), "read-only")
+
+    def _codex_argv(self, *, mode: str, windows: bool, cwd: Any) -> list[str]:
+        cfg = engine.parse_config_dict(_basic_config("https://api.example.com/v1"))
+        orig_find = engine.find_cli_executable
+        orig_mode = engine._codex_sandbox_mode
+        engine.find_cli_executable = lambda rt_name, **kw: ["codex"]
+        engine._codex_sandbox_mode = lambda m, *, windows=None, _w=windows: orig_mode(m, windows=_w)
+        try:
+            with engine.prepare_cli_invocation(
+                runtime="codex",
+                profile=cfg.profiles["default"],
+                model="gpt-6.2-astra",
+                effort="max",
+                mode=mode,
+                prompt="hi",
+                swarm_id="cx",
+                member="w1",
+                state_dir=self.state_dir,
+                config_path=self.root / "swarm.json",
+                redactor=cfg.redactor(),
+                cwd=cwd,
+            ) as (argv, env, stdin_text):
+                self.assertEqual(stdin_text, "hi")
+                self.assertIn("CODEX_HOME", env)
+                return list(argv)
+        finally:
+            engine.find_cli_executable = orig_find
+            engine._codex_sandbox_mode = orig_mode
+
+    def test_prepare_cli_invocation_codex_argv_flags(self) -> None:
+        state = str(self.state_dir.resolve())
+        ws = str(self.ws.resolve())
+
+        win = self._codex_argv(mode="readonly", windows=True, cwd=self.ws)
+        self.assertEqual(win[:4], ["codex", "exec", "--skip-git-repo-check", "--trust"])
+        self.assertEqual(win[win.index("--sandbox") + 1], "danger-full-access")
+        self.assertEqual(win[win.index("-C") + 1], ws)
+        self.assertNotIn("--add-dir", win)
+        self.assertEqual(win[-3:], ["-m", "gpt-6.2-astra", "-"])
+
+        posix_ro = self._codex_argv(mode="readonly", windows=False, cwd=str(self.ws))
+        self.assertEqual(posix_ro[posix_ro.index("--sandbox") + 1], "read-only")
+        self.assertEqual(posix_ro[posix_ro.index("--add-dir") + 1], state)
+        self.assertEqual(posix_ro[posix_ro.index("-C") + 1], ws)
+
+        posix_edit = self._codex_argv(mode="edit", windows=False, cwd=None)
+        self.assertEqual(posix_edit[posix_edit.index("--sandbox") + 1], "workspace-write")
+        self.assertIn("--trust", posix_edit)
+        self.assertNotIn("-C", posix_edit)
+        self.assertEqual(posix_edit[posix_edit.index("--add-dir") + 1], state)
+        self.assertEqual(posix_edit[-3:], ["-m", "gpt-6.2-astra", "-"])
+
+    def test_codex_readonly_worker_gets_strict_notice_and_cwd(self) -> None:
+        cfg_path = _write_swarm_config(self.root / "swarm.json", _basic_config("https://api.example.com/v1"))
+        fake_cli = self.root / "fake_codex_ro.py"
+        fake_cli.write_text(
+            "import os, sys\n"
+            "prompt = sys.stdin.read()\n"
+            "argv = sys.argv[1:]\n"
+            "assert 'STRICT READ-ONLY MODE: Do NOT create, edit, delete, or modify any workspace files' in prompt, prompt\n"
+            "assert '--trust' in argv, argv\n"
+            "assert os.path.normcase(argv[argv.index('-C') + 1]) == os.path.normcase(os.getcwd()), (argv, os.getcwd())\n"
+            "print('MOCK_CODEX_RO_OK')\n",
+            encoding="utf-8",
+        )
+        orig_find = engine.find_cli_executable
+        engine.find_cli_executable = lambda rt_name, **kw: [sys.executable, "-I", "-S", "-B", str(fake_cli)] if rt_name == "codex" else orig_find(rt_name, **kw)
+        rt = engine.SwarmRuntime(state_dir=self.state_dir, config_path=cfg_path)
+        try:
+            sid = "codex-ro"
+            rt.add_members(
+                swarm_id=sid,
+                caller="coordinator",
+                name="auditor",
+                brief="Audit read-only",
+                runtime="codex",
+                mode="readonly",
+                cwd=str(self.ws),
+            )
+            store = rt.store(sid)
+            self.assertTrue(
+                _wait_until(lambda: store.get_roster().get("auditor", {}).get("state") in ("waiting", "error", "stopped"), timeout=15.0)
+            )
+            self.assertEqual(store.get_roster()["auditor"]["state"], "waiting", msg=store.get_roster()["auditor"])
+            msgs = store.read_board(since=0)["messages"]
+            self.assertTrue(any("MOCK_CODEX_RO_OK" in m["text"] for m in msgs), msg=msgs)
+        finally:
+            engine.find_cli_executable = orig_find
+            rt.shutdown()
+
+    # -- Bug #3c: _file_lock re-entrancy & concurrency ---------------------------------------------
+    def test_file_lock_same_thread_reentrancy(self) -> None:
+        lock_path = self.root / "locks" / ".swarm.lock"
+        done = threading.Event()
+
+        def nested() -> None:
+            with engine._file_lock(lock_path, timeout=2.0):
+                with engine._file_lock(lock_path, timeout=2.0):
+                    with engine._file_lock(Path(str(lock_path)), timeout=2.0):
+                        pass
+                # Still held by this thread after the inner release.
+                self.assertEqual(engine._lock_depths().get(engine._canonical_lock_key(lock_path)), 1)
+            self.assertNotIn(engine._canonical_lock_key(lock_path), engine._lock_depths())
+            done.set()
+
+        t = threading.Thread(target=nested, daemon=True)
+        t.start()
+        t.join(timeout=10)
+        self.assertTrue(done.is_set(), "nested _file_lock self-deadlocked")
+        # OS lock fully released: another thread acquires immediately.
+        with engine._file_lock(lock_path, timeout=1.0):
+            pass
+
+    def test_file_lock_multithread_mutual_exclusion_and_path_isolation(self) -> None:
+        lock_a = self.root / "a" / ".swarm.lock"
+        lock_b = self.root / "b" / ".swarm.lock"
+        counter = self.root / "counter.txt"
+        counter.write_text("0", encoding="utf-8")
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                for _ in range(25):
+                    with engine._file_lock(lock_a):
+                        val = int(counter.read_text(encoding="utf-8"))
+                        counter.write_text(str(val + 1), encoding="utf-8")
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+        self.assertFalse(errors, msg=errors)
+        self.assertEqual(int(counter.read_text(encoding="utf-8")), 150)
+
+        holding = threading.Event()
+        release = threading.Event()
+
+        def holder() -> None:
+            with engine._file_lock(lock_a):
+                holding.set()
+                release.wait(10)
+
+        h = threading.Thread(target=holder, daemon=True)
+        h.start()
+        try:
+            self.assertTrue(holding.wait(5))
+            # A different swarm's lock never contends with lock_a.
+            t0 = time.monotonic()
+            with engine._file_lock(lock_b, timeout=1.0):
+                pass
+            self.assertLess(time.monotonic() - t0, 1.0)
+            # Another thread on the same path waits, then reports busy.
+            with self.assertRaises(ValueError):
+                with engine._file_lock(lock_a, timeout=0.2):
+                    pass
+        finally:
+            release.set()
+            h.join(timeout=10)
+
+    # -- Bug #3a: add_members must not hold the lock while provisioning ----------------------------
+    def test_add_members_does_not_block_board_during_provisioning(self) -> None:
+        srv = LocalResponsesWsServer(handler=self._completed_handler)
+        cfg_path = _write_swarm_config(self.root / "swarm.json", _basic_config(srv.base_url))
+        rt = engine.SwarmRuntime(state_dir=self.state_dir, config_path=cfg_path)
+        entered = threading.Event()
+        release = threading.Event()
+        orig_provision = engine.provision_member_workspace
+
+        def slow_provision(**kw: Any):
+            entered.set()
+            release.wait(15)
+            return orig_provision(**kw)
+
+        engine.provision_member_workspace = slow_provision
+        add_result: dict[str, Any] = {}
+        try:
+            sid = "no-lock-io"
+            store = rt.store(sid)
+            store.post_message(sender="coordinator", text="before add")
+
+            def do_add() -> None:
+                try:
+                    add_result["res"] = rt.add_members(
+                        swarm_id=sid, caller="coordinator", name="slowpoke", brief="hello", cwd=str(self.ws)
+                    )
+                except BaseException as exc:
+                    add_result["err"] = exc
+
+            adder = threading.Thread(target=do_add, daemon=True)
+            adder.start()
+            self.assertTrue(entered.wait(10), "provision_member_workspace was never called")
+
+            board_out: dict[str, Any] = {}
+
+            def do_read() -> None:
+                board_out["board"] = store.read_board(since=0)
+                board_out["post"] = store.post_message(sender="coordinator", text="during provisioning")
+
+            reader = threading.Thread(target=do_read, daemon=True)
+            reader.start()
+            reader.join(timeout=5)
+            self.assertFalse(reader.is_alive(), "read_board blocked while add_members provisioned a workspace")
+            self.assertTrue(any(m["text"] == "before add" for m in board_out["board"]["messages"]))
+            self.assertNotIn("slowpoke", store.get_roster())
+
+            release.set()
+            adder.join(timeout=15)
+            self.assertNotIn("err", add_result, msg=add_result.get("err"))
+            self.assertEqual([m["name"] for m in add_result["res"]["added"]], ["slowpoke"])
+            self.assertIn("slowpoke", store.get_roster())
+            self.assertIsNotNone(store.load_session("slowpoke"))
+            self.assertTrue(_wait_until(lambda: store.get_roster()["slowpoke"]["state"] == "waiting"))
+        finally:
+            release.set()
+            engine.provision_member_workspace = orig_provision
+            rt.shutdown()
+            srv.close()
+
+    def test_add_members_cleans_up_provisioned_workspaces_on_failure(self) -> None:
+        srv = LocalResponsesWsServer(handler=self._completed_handler)
+        cfg_path = _write_swarm_config(self.root / "swarm.json", _basic_config(srv.base_url))
+        rt = engine.SwarmRuntime(state_dir=self.state_dir, config_path=cfg_path)
+        orig_provision = engine.provision_member_workspace
+        calls: list[str] = []
+
+        def flaky_provision(**kw: Any):
+            calls.append(kw["member"])
+            if kw["member"].endswith("-2"):
+                raise ValueError("simulated provisioning failure")
+            return orig_provision(**kw)
+
+        engine.provision_member_workspace = flaky_provision
+        try:
+            sid = "prov-fail"
+            with self.assertRaises(ValueError):
+                rt.add_members(
+                    swarm_id=sid, caller="coordinator", name="cp", brief="copy", n=2, workspace="share", cwd=str(self.ws)
+                )
+            store = rt.store(sid)
+            self.assertEqual(calls, ["cp-1", "cp-2"])
+            self.assertFalse((store.dir / "workspaces" / "cp-1").exists())
+            self.assertEqual(store.get_roster(), {})
+            self.assertFalse(rt._pending_adds)
+            # Names are reusable after the failure.
+            engine.provision_member_workspace = orig_provision
+            res = rt.add_members(swarm_id=sid, caller="coordinator", name="cp", brief="retry", n=2, cwd=str(self.ws))
+            self.assertEqual([m["name"] for m in res["added"]], ["cp-1", "cp-2"])
+            self.assertTrue(_wait_until(lambda: all(store.get_roster()[m]["state"] == "waiting" for m in ("cp-1", "cp-2"))))
+        finally:
+            engine.provision_member_workspace = orig_provision
+            rt.shutdown()
+            srv.close()
+
+    # -- Bug #3d: tasks=[] means single worker ---------------------------------------------------
+    def test_add_members_accepts_empty_tasks_list(self) -> None:
+        srv = LocalResponsesWsServer(handler=self._completed_handler)
+        cfg_path = _write_swarm_config(self.root / "swarm.json", _basic_config(srv.base_url))
+        rt = engine.SwarmRuntime(state_dir=self.state_dir, config_path=cfg_path)
+        try:
+            sid = "empty-tasks"
+            res = rt.add_members(swarm_id=sid, caller="coordinator", name="solo", brief="one", tasks=[], cwd=str(self.ws))
+            self.assertEqual([m["name"] for m in res["added"]], ["solo"])
+            for bad in (["ok", "  "], [1], "not-a-list"):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        rt.add_members(swarm_id=sid, caller="coordinator", name="bad", brief="x", tasks=bad, cwd=str(self.ws))  # type: ignore[arg-type]
+            store = rt.store(sid)
+            self.assertTrue(_wait_until(lambda: store.get_roster()["solo"]["state"] == "waiting"))
+        finally:
+            rt.shutdown()
+            srv.close()
+
+    # -- Bug #3b: capped, link-skipping workspace copy -------------------------------------------
+    def test_copy_workspace_tree_skips_links_ignored_and_state(self) -> None:
+        src = self.root / "src"
+        (src / "pkg").mkdir(parents=True)
+        (src / "pkg" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+        (src / "top.txt").write_text("top\n", encoding="utf-8")
+        (src / "node_modules" / "dep").mkdir(parents=True)
+        (src / "node_modules" / "dep" / "big.js").write_text("ignored\n", encoding="utf-8")
+        inner_state = src / "inner-state"
+        (inner_state / "swarms").mkdir(parents=True)
+        (inner_state / "swarms" / "roster.json").write_text("{}", encoding="utf-8")
+        linked = 0
+        try:
+            os.symlink(str(src / "top.txt"), str(src / "link.txt"))
+            linked += 1
+        except (OSError, NotImplementedError):
+            pass
+        if os.name == "nt":
+            import _winapi
+
+            try:
+                _winapi.CreateJunction(str(src), str(src / "pkg" / "loop"))
+                linked += 1
+            except OSError:
+                pass
+        else:
+            try:
+                os.symlink(str(src), str(src / "pkg" / "loop"), target_is_directory=True)
+                linked += 1
+            except OSError:
+                pass
+
+        dst = self.root / "dst"
+        engine._copy_workspace_tree(src, dst, inner_state, workspace_mode="share")
+        self.assertEqual((dst / "pkg" / "mod.py").read_text(encoding="utf-8"), "x = 1\n")
+        self.assertTrue((dst / "top.txt").is_file())
+        self.assertFalse((dst / "node_modules").exists())
+        self.assertFalse((dst / "inner-state").exists())
+        self.assertFalse((dst / "link.txt").exists())
+        self.assertFalse((dst / "pkg" / "loop").exists())
+        if not linked:
+            self.skipTest("symlink/junction creation unavailable; link-skip path not exercised")
+
+    def test_copy_workspace_tree_enforces_file_and_byte_limits(self) -> None:
+        src = self.root / "big"
+        (src / "sub").mkdir(parents=True)
+        for i in range(6):
+            (src / "sub" / f"f{i}.bin").write_bytes(b"\0" * 64)
+        orig_bytes, orig_files = engine.MAX_WORKSPACE_COPY_BYTES, engine.MAX_WORKSPACE_COPY_FILES
+        try:
+            engine.MAX_WORKSPACE_COPY_FILES = 3
+            dst = self.root / "dst-files"
+            with self.assertRaises(ValueError) as ctx:
+                engine._copy_workspace_tree(src, dst, self.state_dir, workspace_mode="branch")
+            msg = str(ctx.exception)
+            self.assertIn("workspace='branch'", msg)
+            self.assertIn("3-file copy limit", msg)
+            self.assertIn("workspace='inherit'", msg)
+            self.assertFalse(dst.exists(), "partial copy target must be removed")
+
+            engine.MAX_WORKSPACE_COPY_FILES = orig_files
+            engine.MAX_WORKSPACE_COPY_BYTES = 200
+            dst2 = self.root / "dst-bytes"
+            with self.assertRaises(ValueError) as ctx2:
+                engine._copy_workspace_tree(src, dst2, self.state_dir, workspace_mode="share")
+            self.assertIn("Cannot isolate non-git workspace", str(ctx2.exception))
+            self.assertFalse(dst2.exists())
+
+            # Under the limits the copy succeeds.
+            engine.MAX_WORKSPACE_COPY_BYTES = orig_bytes
+            dst3 = self.root / "dst-ok"
+            engine._copy_workspace_tree(src, dst3, self.state_dir)
+            self.assertEqual(len(list((dst3 / "sub").iterdir())), 6)
+        finally:
+            engine.MAX_WORKSPACE_COPY_BYTES, engine.MAX_WORKSPACE_COPY_FILES = orig_bytes, orig_files
+        self.assertEqual(engine.MAX_WORKSPACE_COPY_BYTES, 512 * 1024 * 1024)
+        self.assertEqual(engine.MAX_WORKSPACE_COPY_FILES, 25_000)
+
+    def test_copy_workspace_tree_is_cancel_aware(self) -> None:
+        src = self.root / "cancel-src"
+        src.mkdir()
+        (src / "a.txt").write_text("a", encoding="utf-8")
+        ev = threading.Event()
+        ev.set()
+        dst = self.root / "cancel-dst"
+        with engine.cancel_scope(ev):
+            with self.assertRaises(engine._TurnCancelled):
+                engine._copy_workspace_tree(src, dst, self.state_dir)
+        self.assertFalse(dst.exists())
 
 
 if __name__ == "__main__":

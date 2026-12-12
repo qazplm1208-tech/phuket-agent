@@ -1,6 +1,6 @@
 {
   "name": "phuket-agent",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "productName": "Phuket Agent",
   "description": "Universal Multi-Agent Swarm Workbench for AI Coding Clients",
   "author": "Phuket Agent",
@@ -19,8 +19,9 @@
     "icons": "node scripts/generate-desktop-icons.mjs",
     "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "test": "node --import tsx --test \"server/**/*.test.ts\" \"electron/*.test.mjs\"",
-    "dist:win": "npm run build && electron-builder --win --publish never",
-    "dist:mac": "npm run build && electron-builder --mac --publish never"
+    "fetch:ffmpeg": "node scripts/fetch-ffmpeg.mjs",
+    "dist:win": "node scripts/fetch-ffmpeg.mjs --platform win && npm run build && electron-builder --win --publish never",
+    "dist:mac": "node scripts/fetch-ffmpeg.mjs --platform mac && npm run build && electron-builder --mac --publish never"
   },
   "dependencies": {
     "@iarna/toml": "^2.2.5",
@@ -58,7 +59,10 @@
     "files": [
       "dist/**/*", "electron/**/*", "swarm/swarm_mcp_server.py", "swarm/swarm_engine.py", "package.json",
       "!dist/**/*.map", "!**/*.test.*", "!swarm/test_*.py", "!**/__pycache__/**",
-      "!.work/**", "!.npm-cache/**", "!dist/server/test/**", "!web/**", "!server/**", "!shared/**", "!scripts/**"
+      "!.work/**", "!.npm-cache/**", "!vendor/**", "!dist/server/test/**", "!web/**", "!server/**", "!shared/**", "!scripts/**"
+    ],
+    "extraResources": [
+      { "from": "vendor/ffmpeg/${os}-${arch}", "to": "bin", "filter": ["**/*"] }
     ],
     "win": {
       "icon": "electron/icon.ico",

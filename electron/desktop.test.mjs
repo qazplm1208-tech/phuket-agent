@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { crc32, inflateSync } from 'node:zlib';
 import { EventEmitter } from 'node:events';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { backendURL, selectUiURL } from './backend.mjs';
+import { backendURL, detectBundledFfmpegDir, selectUiURL } from './backend.mjs';
 import { createUpdater } from './updater.mjs';
 
 const asset = name => readFileSync(new URL(name, import.meta.url));
@@ -57,6 +59,22 @@ test('only a loopback development URL is accepted and it is ignored in packaged 
   assert.equal(selectUiURL(true, 'http://example.org').href, backendURL.href);
   assert.equal(selectUiURL(false, 'http://127.0.0.1:5173').port, '5173');
   assert.throws(() => selectUiURL(false, 'https://example.org'));
+});
+test('detectBundledFfmpegDir prioritizes packaged resources/bin then dev vendor/ffmpeg/<os>-<arch>', () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'phuket-agent-ff-'));
+  try {
+    const appDir = path.join(tmp, 'resources', 'app');
+    const devBin = path.join(appDir, 'vendor', 'ffmpeg', 'win-x64');
+    const pkgBin = path.join(tmp, 'resources', 'bin');
+    mkdirSync(devBin, { recursive: true });
+    writeFileSync(path.join(devBin, 'ffmpeg.exe'), 'MZ');
+    assert.equal(detectBundledFfmpegDir(appDir, 'win32', 'x64'), path.resolve(devBin));
+    mkdirSync(pkgBin, { recursive: true });
+    writeFileSync(path.join(pkgBin, 'ffprobe.exe'), 'MZ');
+    assert.equal(detectBundledFfmpegDir(appDir, 'win32', 'x64'), path.resolve(pkgBin));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 const release = { version: '2.0.0', releaseName: 'Test release', releaseNotes: '<p>Notes</p>', releaseDate: '2026-01-01' };

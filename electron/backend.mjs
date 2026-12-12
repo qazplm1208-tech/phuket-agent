@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import fs from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -9,6 +10,26 @@ const port = process.env.PHUKET_AGENT_PORT || '15730';
 if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error('Invalid PHUKET_AGENT_PORT');
 export const backendURL = new URL(`http://127.0.0.1:${port}`);
 let ownedChild, stopping;
+
+export function detectBundledFfmpegDir(root = projectRoot, platform = process.platform, arch = process.arch) {
+  const ext = platform === 'win32' ? '.exe' : '';
+  const osTag = platform === 'win32' ? 'win' : platform === 'darwin' ? 'mac' : platform;
+  const candidates = [
+    path.join(path.dirname(root), 'bin'),
+    path.join(root, 'vendor', 'ffmpeg', `${osTag}-${arch}`),
+  ];
+  for (const dir of candidates) {
+    try {
+      if (
+        fs.statSync(path.join(dir, `ffmpeg${ext}`), { throwIfNoEntry: false })?.isFile() ||
+        fs.statSync(path.join(dir, `ffprobe${ext}`), { throwIfNoEntry: false })?.isFile()
+      ) {
+        return path.resolve(dir);
+      }
+    } catch { /* ignore unreadable candidate */ }
+  }
+  return null;
+}
 
 export function webURL(value) {
   if (typeof value !== 'string' || !/^https?:\/\//i.test(value) || /[\\\x00-\x1f\x7f]/.test(value)) return null;
@@ -42,9 +63,14 @@ async function healthy(timeout) {
 }
 export async function ensureBackend(isQuitting) {
   if (await healthy(800) || isQuitting()) return;
+  const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1', PHUKET_AGENT_PORT: port };
+  if (!env.PHUKET_FFMPEG_DIR?.trim()) {
+    const bundledFfmpeg = detectBundledFfmpegDir();
+    if (bundledFfmpeg) env.PHUKET_FFMPEG_DIR = bundledFfmpeg;
+  }
   const child = spawn(process.execPath, ['--require', path.join(import.meta.dirname, 'backend-lifetime.cjs'), path.join(projectRoot, 'dist/server/index.js')], {
     cwd: projectRoot, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', PHUKET_AGENT_PORT: port },
+    env,
   });
   ownedChild = child;
   child.once('exit', () => { if (ownedChild === child) ownedChild = undefined; });

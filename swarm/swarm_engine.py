@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phuket Swarm v2.0.2 core engine (pure Python 3.10+ stdlib).
+"""Phuket Swarm v2.0.3 core engine (pure Python 3.10+ stdlib).
 
 Provides:
 - Config loading & secret redaction (`SWARM_CONFIG_FILE`, default ~/.phuket-agent/swarm/server/swarm.json)
@@ -27,6 +27,7 @@ import ipaddress
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import socket
@@ -53,7 +54,7 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 # ---------------------------------------------------------------------------
 
 SERVER_NAME = "phuket-swarm"
-SERVER_VERSION = "2.0.2"
+SERVER_VERSION = "2.0.3"
 SUPPORTED_MCP_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
 
 VALID_PROTOCOLS = ("openai-responses", "openai-chat", "anthropic-messages", "gemini-native")
@@ -99,6 +100,8 @@ MAX_FANOUT_WORKERS = 20
 MAX_SESSION_JSON_BYTES = 64 * 1024 * 1024
 MAX_INLINE_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_INLINE_MEDIA_DATA_URL_CHARS = 52_428_800  # 50 MiB inclusive of data:...;base64, prefix
+MAX_INLINE_AUDIO_RAW_BYTES = 36 * 1024 * 1024  # 36 MiB raw -> ~48 MiB base64 (< 50 MiB data URL cap)
+MAX_INLINE_AUDIO_SECONDS = 1195.0  # safely below OpenAI's 20-minute (1200s) audio cap
 MAX_AUDIO_UPLOAD_BYTES = 100 * 1024 * 1024
 MAX_VIDEO_UPLOAD_BYTES = 512 * 1024 * 1024
 MAX_VIDEO_FRAME_BYTES = 50 * 1024 * 1024
@@ -127,7 +130,7 @@ _AUDIO_EXT_MIMES = {
     ".ogg": "audio/ogg",
     ".pcm": "audio/pcm",
 }
-_AUDIO_TRANSCODE_EXTS = frozenset({".flac", ".aac", ".opus"})
+_AUDIO_TRANSCODE_EXTS = frozenset({".flac", ".aac", ".opus", ".wma"})
 _VIDEO_EXT_MIMES = {
     ".mp4": "video/mp4",
     ".mov": "video/quicktime",
@@ -170,6 +173,11 @@ IGNORED_DIRS = {
     "build",
     "target",
 }
+
+# Hard caps for non-git `share` / `branch` workspace copies (git repos use worktrees/clones).
+MAX_WORKSPACE_COPY_BYTES = 512 * 1024 * 1024
+MAX_WORKSPACE_COPY_FILES = 25_000
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 MEMBER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 SWARM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -456,54 +464,104 @@ def _append_jsonl_atomic(path: Path, entry: dict[str, Any]) -> None:
         Path(tmp.name).unlink(missing_ok=True)
 
 
-_LOCK_STRIPES = [threading.Lock() for _ in range(32)]
+# Per-canonical-path in-process locks. Each lock file path gets its own RLock so two
+# different swarms never contend on a shared hash stripe, and a thread that already
+# holds `_file_lock(p)` can re-enter it without self-deadlocking on the OS-level
+# `msvcrt.locking` / `fcntl.flock` (the OS lock is taken at depth 0->1 and released
+# at depth 1->0 only).
+_PATH_LOCKS: dict[str, threading.RLock] = {}
+_PATH_LOCKS_GUARD = threading.Lock()
+_LOCK_DEPTH = threading.local()
+
+
+def _canonical_lock_key(path: Path) -> str:
+    raw = os.path.abspath(os.fspath(path))
+    try:
+        raw = os.path.realpath(raw)
+    except (OSError, ValueError):
+        pass
+    return os.path.normcase(raw)
+
+
+def _path_rlock(key: str) -> threading.RLock:
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+def _lock_depths() -> dict[str, int]:
+    depths = getattr(_LOCK_DEPTH, "depths", None)
+    if depths is None:
+        depths = {}
+        _LOCK_DEPTH.depths = depths
+    return depths
 
 
 @contextmanager
 def _file_lock(path: Path, timeout: float = 15.0):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-
-    def _private_open(name: str, flags: int) -> int:
-        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
-
-    stripe = _LOCK_STRIPES[hash(str(path)) % len(_LOCK_STRIPES)]
-    with stripe, open(_guard_leaf(path), "a+b", opener=_private_open) as stream:
-        _check_regular_stat(os.fstat(stream.fileno()), path.name)
-        stream.seek(0)
-        deadline = time.monotonic() + timeout
-        locked = False
-        while True:
+    key = _canonical_lock_key(path)
+    depths = _lock_depths()
+    rlock = _path_rlock(key)
+    if not rlock.acquire(timeout=max(0.0, float(timeout))):
+        raise ValueError("Swarm storage is busy; retry.")
+    try:
+        if depths.get(key, 0) > 0:
+            # Same-thread re-entry: the OS lock is already held by this thread.
+            depths[key] += 1
             try:
-                if os.name == "nt":
-                    import msvcrt
+                yield
+            finally:
+                depths[key] -= 1
+            return
 
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
+        def _private_open(name: str, flags: int) -> int:
+            return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
 
-                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                locked = True
-                break
-            except OSError as exc:
-                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or time.monotonic() >= deadline:
-                    raise ValueError("Swarm storage is busy; retry.") from None
-                time.sleep(0.02)
-        try:
-            yield
-        finally:
-            if locked:
+        with open(_guard_leaf(path), "a+b", opener=_private_open) as stream:
+            _check_regular_stat(os.fstat(stream.fileno()), path.name)
+            stream.seek(0)
+            deadline = time.monotonic() + timeout
+            locked = False
+            while True:
                 try:
-                    stream.seek(0)
                     if os.name == "nt":
                         import msvcrt
 
-                        msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
                     else:
                         import fcntl
 
-                        fcntl.flock(stream, fcntl.LOCK_UN)
-                except OSError:
-                    pass
+                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or time.monotonic() >= deadline:
+                        raise ValueError("Swarm storage is busy; retry.") from None
+                    time.sleep(0.02)
+            depths[key] = 1
+            try:
+                yield
+            finally:
+                depths.pop(key, None)
+                if locked:
+                    try:
+                        stream.seek(0)
+                        if os.name == "nt":
+                            import msvcrt
+
+                            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                        else:
+                            import fcntl
+
+                            fcntl.flock(stream, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+    finally:
+        rlock.release()
 
 
 def _owner_alive(pid: Any) -> bool:
@@ -708,6 +766,7 @@ class SwarmConfig:
     compact_keep_recent_groups: int = DEFAULT_COMPACT_KEEP_RECENT_GROUPS
     default_workspace: str = ""
     custom_instructions: str = ""
+    ffmpeg_dir: str = ""
     profiles: dict[str, SwarmProfile] = field(default_factory=dict, repr=False)
     redaction_keys: tuple[str, ...] = field(default=(), repr=False)
 
@@ -857,6 +916,7 @@ def parse_config_dict(data: dict[str, Any]) -> SwarmConfig:
 
     default_workspace = _strip_controls(str(data.get("default_workspace", "") or ""))
     custom_instructions = str(data.get("custom_instructions", "") or "").strip()[:8192]
+    ffmpeg_dir = _strip_controls(str(data.get("ffmpeg_dir", "") or ""))
 
     return SwarmConfig(
         version=version,
@@ -874,6 +934,7 @@ def parse_config_dict(data: dict[str, Any]) -> SwarmConfig:
         compact_keep_recent_groups=raw_keep,
         default_workspace=default_workspace,
         custom_instructions=custom_instructions,
+        ffmpeg_dir=ffmpeg_dir,
         profiles=profiles,
         redaction_keys=tuple(dict.fromkeys(all_keys)),
     )
@@ -1929,11 +1990,136 @@ def delete_openai_file(
     return parsed
 
 
+def _windows_file_is_low_integrity(path: Path) -> bool:
+    """Read-only Windows SACL check: True if file/dir carries a Low/Untrusted Mandatory Label (< Medium 0x2000)."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        advapi32.GetNamedSecurityInfoW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        sacl = ctypes.c_void_p()
+        sd = ctypes.c_void_p()
+        # SE_FILE_OBJECT = 1, LABEL_SECURITY_INFORMATION = 0x10
+        if advapi32.GetNamedSecurityInfoW(str(path), 1, 0x10, None, None, None, ctypes.byref(sacl), ctypes.byref(sd)) != 0:
+            return False
+        try:
+            if not sacl.value:
+                return False
+
+            class _AclSizeInfo(ctypes.Structure):
+                _fields_ = [
+                    ("AceCount", wintypes.DWORD),
+                    ("AclBytesInUse", wintypes.DWORD),
+                    ("AclBytesFree", wintypes.DWORD),
+                ]
+
+            class _MandatoryLabelAce(ctypes.Structure):
+                _fields_ = [
+                    ("AceType", ctypes.c_ubyte),
+                    ("AceFlags", ctypes.c_ubyte),
+                    ("AceSize", wintypes.WORD),
+                    ("Mask", wintypes.DWORD),
+                    ("SidStart", wintypes.DWORD),
+                ]
+
+            advapi32.GetAclInformation.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD]
+            advapi32.GetAclInformation.restype = wintypes.BOOL
+            advapi32.GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+            advapi32.GetAce.restype = wintypes.BOOL
+            advapi32.GetSidSubAuthorityCount.argtypes = [ctypes.c_void_p]
+            advapi32.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
+            advapi32.GetSidSubAuthority.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+            advapi32.GetSidSubAuthority.restype = ctypes.POINTER(wintypes.DWORD)
+
+            info = _AclSizeInfo()
+            if not advapi32.GetAclInformation(sacl, ctypes.byref(info), ctypes.sizeof(info), 2):
+                return False
+            for idx in range(info.AceCount):
+                ace_ptr = ctypes.c_void_p()
+                if advapi32.GetAce(sacl, idx, ctypes.byref(ace_ptr)) and ace_ptr.value:
+                    ace = _MandatoryLabelAce.from_address(ace_ptr.value)
+                    if ace.AceType == 0x11:  # SYSTEM_MANDATORY_LABEL_ACE_TYPE
+                        sid_ptr = ctypes.c_void_p(ace_ptr.value + _MandatoryLabelAce.SidStart.offset)
+                        cnt_ptr = advapi32.GetSidSubAuthorityCount(sid_ptr)
+                        if cnt_ptr and cnt_ptr.contents.value > 0:
+                            rid_ptr = advapi32.GetSidSubAuthority(sid_ptr, cnt_ptr.contents.value - 1)
+                            if rid_ptr and rid_ptr.contents.value < 0x2000:
+                                return True
+            return False
+        finally:
+            if sd.value:
+                kernel32.LocalFree(sd)
+    except Exception:
+        return False
+
+
 def _is_usable_media_binary(path: Path, windows: bool) -> bool:
     try:
-        return path.is_file() and (windows or os.access(path, os.X_OK))
+        if not (path.is_file() and (windows or os.access(path, os.X_OK))):
+            return False
+        if (
+            windows
+            and os.name == "nt"
+            and _windows_file_is_low_integrity(path)
+            and not _windows_file_is_low_integrity(Path(tempfile.gettempdir()))
+        ):
+            return False
+        return True
     except OSError:
         return False
+
+
+def _find_media_binary_in_dir(base: Path, name: str, exe: str, is_win: bool) -> str | None:
+    if _is_usable_media_binary(base, is_win) and base.stem.lower() == name:
+        return str(base.resolve())
+    for cand in (base / exe, base / "bin" / exe):
+        if _is_usable_media_binary(cand, is_win):
+            return str(cand.resolve())
+    if base.is_dir():
+        for pattern in (f"*/bin/{exe}", f"*/*/bin/{exe}"):
+            for cand in sorted(base.glob(pattern)):
+                if _is_usable_media_binary(cand, is_win):
+                    return str(cand.resolve())
+    return None
+
+
+def _configured_ffmpeg_dir() -> str:
+    try:
+        return load_config().ffmpeg_dir.strip()
+    except Exception:
+        return ""
+
+
+def _bundled_ffmpeg_dirs(is_win: bool) -> list[Path]:
+    arch_raw = platform.machine().lower()
+    if arch_raw in ("amd64", "x86_64", "x64"):
+        arch = "x64"
+    elif arch_raw in ("arm64", "aarch64"):
+        arch = "arm64"
+    else:
+        arch = arch_raw or "x64"
+    os_tag = "win" if is_win else ("mac" if sys.platform == "darwin" else sys.platform)
+    return [
+        SCRIPT_DIR.parent.parent / "bin",  # packaged <resources>/bin when SCRIPT_DIR is <resources>/app/swarm
+        SCRIPT_DIR.parent / "vendor" / "ffmpeg" / f"{os_tag}-{arch}",  # dev repo vendor/ffmpeg/<os>-<arch>
+    ]
 
 
 def _find_media_binary(name: str, *, windows: bool | None = None) -> str | None:
@@ -1945,25 +2131,30 @@ def _find_media_binary(name: str, *, windows: bool | None = None) -> str | None:
     # 1. Explicit PHUKET_FFMPEG_DIR override
     env_dir = os.environ.get("PHUKET_FFMPEG_DIR", "").strip()
     if env_dir:
-        base = Path(env_dir).expanduser()
-        if _is_usable_media_binary(base, is_win) and base.stem.lower() == name:
-            return str(base.resolve())
-        for cand in (base / exe, base / "bin" / exe):
-            if _is_usable_media_binary(cand, is_win):
-                return str(cand.resolve())
-        if base.is_dir():
-            for pattern in (f"*/bin/{exe}", f"*/*/bin/{exe}"):
-                for cand in sorted(base.glob(pattern)):
-                    if _is_usable_media_binary(cand, is_win):
-                        return str(cand.resolve())
+        found = _find_media_binary_in_dir(Path(env_dir).expanduser(), name, exe, is_win)
+        if found:
+            return found
 
-    # 2. PATH via shutil.which
+    # 2. Configured ffmpeg_dir from swarm.json (written by Phuket Agent for bundled resources/bin)
+    cfg_dir = _configured_ffmpeg_dir()
+    if cfg_dir:
+        found = _find_media_binary_in_dir(Path(cfg_dir).expanduser(), name, exe, is_win)
+        if found:
+            return found
+
+    # 3. Packaged <resources>/bin and dev vendor/ffmpeg/<os>-<arch>/ BEFORE system PATH
+    for bundled_dir in _bundled_ffmpeg_dirs(is_win):
+        found = _find_media_binary_in_dir(bundled_dir, name, exe, is_win)
+        if found:
+            return found
+
+    # 4. PATH via shutil.which
     for query in ((name, exe) if is_win else (name,)):
         found = shutil.which(query)
         if found and _is_usable_media_binary(Path(found), is_win):
             return str(Path(found).resolve())
 
-    # 3. Standard platform install locations
+    # 5. Standard platform install locations (including installed Phuket Agent resources/bin)
     candidates: list[Path] = []
     if is_win:
         pf_dirs: list[Path] = []
@@ -1980,6 +2171,7 @@ def _find_media_binary(name: str, *, windows: bool | None = None) -> str | None:
             if key in seen_pf:
                 continue
             seen_pf.add(key)
+            candidates.append(pf / "Phuket Agent" / "resources" / "bin" / exe)
             for ff_dir in (pf / "FFmpeg", pf / "ffmpeg"):
                 candidates.extend((ff_dir / exe, ff_dir / "bin" / exe))
                 if ff_dir.is_dir():
@@ -2012,6 +2204,7 @@ def _find_media_binary(name: str, *, windows: bool | None = None) -> str | None:
     else:
         candidates.extend(
             (
+                Path("/Applications/Phuket Agent.app/Contents/Resources/bin") / name,
                 Path("/opt/homebrew/bin") / name,
                 Path("/usr/local/bin") / name,
                 Path("/usr/bin") / name,
@@ -2112,8 +2305,8 @@ def _parse_ffprobe_duration(value: Any) -> float | None:
     return None
 
 
-def _probe_video_metadata(path: Path) -> dict[str, Any]:
-    """Probe local video file with ffprobe and return OpenAI ResponseVideoMetadata."""
+def _ffprobe_json(path: Path) -> dict[str, Any]:
+    """Run ffprobe on a local regular file and return parsed JSON with format & streams."""
     _check_regular_stat(path.lstat(), path.name)
     ffprobe = _find_media_binary("ffprobe")
     if not ffprobe:
@@ -2136,7 +2329,43 @@ def _probe_video_metadata(path: Path) -> dict[str, Any]:
         info = json.loads(stdout_b.decode("utf-8"))
     except ValueError as exc:
         raise RuntimeError(f"ffprobe returned invalid JSON: {exc}") from None
+    if not isinstance(info, dict) or not isinstance(info.get("streams"), list):
+        raise ValueError("ffprobe output missing streams list.")
+    return info
 
+
+def _extract_audio_duration_from_ffprobe(info: dict[str, Any]) -> float | None:
+    streams = info.get("streams") if isinstance(info, dict) else None
+    fmt = info.get("format") if isinstance(info, dict) else None
+    if isinstance(fmt, dict):
+        dur = _parse_ffprobe_duration(fmt.get("duration"))
+        if dur is not None:
+            return dur
+    if isinstance(streams, list):
+        for s in streams:
+            if isinstance(s, dict) and s.get("codec_type") == "audio":
+                tags = s.get("tags") if isinstance(s.get("tags"), dict) else {}
+                dur = (
+                    _parse_ffprobe_duration(s.get("duration"))
+                    or _parse_ffprobe_duration(tags.get("DURATION") or tags.get("duration"))
+                )
+                if dur is not None:
+                    return dur
+    return None
+
+
+def _probe_audio_duration(path: Path) -> float | None:
+    """Best-effort audio duration probe in seconds via ffprobe; returns None if unavailable or unparseable."""
+    if not _find_media_binary("ffprobe"):
+        return None
+    try:
+        info = _ffprobe_json(path)
+    except Exception:
+        return None
+    return _extract_audio_duration_from_ffprobe(info)
+
+
+def _video_metadata_from_ffprobe(info: dict[str, Any]) -> dict[str, Any]:
     streams = info.get("streams") if isinstance(info, dict) else None
     fmt = info.get("format") if isinstance(info, dict) else None
     if not isinstance(streams, list):
@@ -2205,6 +2434,11 @@ def _probe_video_metadata(path: Path) -> dict[str, Any]:
         "has_audio": bool(has_audio),
         "source_fps": round(float(source_fps), 4),
     }
+
+
+def _probe_video_metadata(path: Path) -> dict[str, Any]:
+    """Probe local video file with ffprobe and return OpenAI ResponseVideoMetadata."""
+    return _video_metadata_from_ffprobe(_ffprobe_json(path))
 
 
 def _encode_data_url(mime_type: str, raw: bytes) -> str:
@@ -2599,63 +2833,130 @@ def _extract_video_compat_parts(path: Path, metadata: dict[str, Any]) -> list[di
 
 
 def _transcode_audio_for_openai(path: Path) -> tuple[bytes, str, str]:
-    """Transcode .flac/.aac/.opus audio to OpenAI-supported MP3 (fallback WAV) using local ffmpeg."""
+    """Transcode/compress audio (.flac/.aac/.opus/.wma or oversized/long inline audio) to OpenAI-supported MP3 (64k -> 32k step-down, fallback M4A/WAV) using local ffmpeg."""
     _check_regular_stat(path.lstat(), path.name)
     ffmpeg = _find_media_binary("ffmpeg")
     if not ffmpeg:
         raise RuntimeError(f"Transcoding '{path.suffix.lower()}' audio requires local ffmpeg (not found).")
+    max_sec = float(MAX_INLINE_AUDIO_SECONDS)
+    max_sec_arg = str(int(max_sec)) if max_sec.is_integer() else f"{max_sec:.3f}"
     with tempfile.TemporaryDirectory(prefix="phuket_atrans_") as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
-        mp3_path = tmp_dir / f"{path.stem}.mp3"
-        rc, _, _ = _run_media_subprocess(
-            [
-                ffmpeg,
-                "-v",
-                "error",
-                "-y",
-                "-i",
-                str(path),
-                "-vn",
-                "-sn",
-                "-dn",
-                "-c:a",
-                "libmp3lame",
-                "-b:a",
-                "128k",
-                str(mp3_path),
-            ],
-            timeout=FFMPEG_TIMEOUT_SECONDS,
-        )
-        if rc == 0 and mp3_path.is_file() and mp3_path.stat().st_size > 0:
-            return mp3_path.read_bytes(), "audio/mpeg", mp3_path.name
-        wav_path = tmp_dir / f"{path.stem}.wav"
-        rc_w, _, stderr_w = _run_media_subprocess(
-            [
-                ffmpeg,
-                "-v",
-                "error",
-                "-y",
-                "-i",
-                str(path),
-                "-vn",
-                "-sn",
-                "-dn",
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                "-c:a",
-                "pcm_s16le",
-                "-f",
-                "wav",
-                str(wav_path),
-            ],
-            timeout=FFMPEG_TIMEOUT_SECONDS,
-        )
-        if rc_w == 0 and wav_path.is_file() and wav_path.stat().st_size > 44:
-            return wav_path.read_bytes(), "audio/wav", wav_path.name
-        err_txt = stderr_w.decode("utf-8", errors="replace").strip()[:400]
-        raise RuntimeError(f"ffmpeg audio transcode failed: {err_txt or 'unknown error'}")
+        last_err = ""
+        best_candidate: tuple[bytes, str, str] | None = None
+
+        # 1. Try mono 16 kHz MP3 at 64k, stepping down to 32k if the encoded data URL still exceeds the 50 MiB cap.
+        for bitrate in ("64k", "32k"):
+            mp3_path = tmp_dir / f"{path.stem}_{bitrate}.mp3"
+            rc, _, stderr_b = _run_media_subprocess(
+                [
+                    ffmpeg,
+                    "-v",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(path),
+                    "-vn",
+                    "-sn",
+                    "-dn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    bitrate,
+                    "-t",
+                    max_sec_arg,
+                    str(mp3_path),
+                ],
+                timeout=FFMPEG_TIMEOUT_SECONDS,
+            )
+            if rc == 0 and mp3_path.is_file() and mp3_path.stat().st_size > 0:
+                raw = mp3_path.read_bytes()
+                best_candidate = (raw, "audio/mpeg", f"{path.stem}.mp3")
+                if len(_encode_data_url("audio/mpeg", raw)) <= MAX_INLINE_MEDIA_DATA_URL_CHARS:
+                    return best_candidate
+                continue
+            last_err = stderr_b.decode("utf-8", errors="replace").strip()[:400]
+            break
+
+        # 2. Fallback to AAC M4A (64k -> 32k) if libmp3lame is unavailable.
+        if best_candidate is None:
+            for bitrate in ("64k", "32k"):
+                m4a_path = tmp_dir / f"{path.stem}_{bitrate}.m4a"
+                rc_m, _, stderr_m = _run_media_subprocess(
+                    [
+                        ffmpeg,
+                        "-v",
+                        "error",
+                        "-y",
+                        "-i",
+                        str(path),
+                        "-vn",
+                        "-sn",
+                        "-dn",
+                        "-ac",
+                        "1",
+                        "-ar",
+                        "16000",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        bitrate,
+                        "-movflags",
+                        "+faststart",
+                        "-t",
+                        max_sec_arg,
+                        str(m4a_path),
+                    ],
+                    timeout=FFMPEG_TIMEOUT_SECONDS,
+                )
+                if rc_m == 0 and m4a_path.is_file() and m4a_path.stat().st_size > 0:
+                    raw = m4a_path.read_bytes()
+                    best_candidate = (raw, "audio/mp4", f"{path.stem}.m4a")
+                    if len(_encode_data_url("audio/mp4", raw)) <= MAX_INLINE_MEDIA_DATA_URL_CHARS:
+                        return best_candidate
+                    continue
+                last_err = stderr_m.decode("utf-8", errors="replace").strip()[:400]
+                break
+
+        # 3. Last-resort WAV fallback if neither MP3 nor AAC succeeded.
+        if best_candidate is None:
+            wav_path = tmp_dir / f"{path.stem}.wav"
+            rc_w, _, stderr_w = _run_media_subprocess(
+                [
+                    ffmpeg,
+                    "-v",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(path),
+                    "-vn",
+                    "-sn",
+                    "-dn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-c:a",
+                    "pcm_s16le",
+                    "-t",
+                    max_sec_arg,
+                    "-f",
+                    "wav",
+                    str(wav_path),
+                ],
+                timeout=FFMPEG_TIMEOUT_SECONDS,
+            )
+            if rc_w == 0 and wav_path.is_file() and wav_path.stat().st_size > 44:
+                return wav_path.read_bytes(), "audio/wav", wav_path.name
+            last_err = stderr_w.decode("utf-8", errors="replace").strip()[:400] or last_err
+
+        if best_candidate is not None:
+            return best_candidate
+        raise RuntimeError(f"ffmpeg audio transcode failed: {last_err or 'unknown error'}")
 
 
 def _message_item(text: str, role: str = "assistant") -> dict[str, Any]:
@@ -4107,16 +4408,40 @@ class WorkspaceToolExecutor:
                 [],
             )
 
-        # Determine media kind (disambiguate .webm via ffprobe when available)
+        # Determine media kind (disambiguate .webm via ffprobe stream probing when available)
         kind = "unknown"
         webm_probe_meta: dict[str, Any] | None = None
+        webm_audio_duration: float | None = None
         if ext in _IMAGE_EXT_MIMES:
             kind = "image"
         elif ext == ".webm":
-            try:
-                webm_probe_meta = _probe_video_metadata(target)
-                kind = "video"
-            except Exception:
+            if _find_media_binary("ffprobe"):
+                try:
+                    webm_info = _ffprobe_json(target)
+                    streams = webm_info.get("streams") or []
+                    has_video_stream = any(
+                        isinstance(s, dict)
+                        and s.get("codec_type") == "video"
+                        and not (isinstance(s.get("disposition"), dict) and s["disposition"].get("attached_pic") == 1)
+                        for s in streams
+                    )
+                    has_audio_stream = any(
+                        isinstance(s, dict) and s.get("codec_type") == "audio" for s in streams
+                    )
+                    if has_video_stream:
+                        kind = "video"
+                        try:
+                            webm_probe_meta = _video_metadata_from_ffprobe(webm_info)
+                        except Exception:
+                            webm_probe_meta = None
+                    elif has_audio_stream:
+                        kind = "audio"
+                        webm_audio_duration = _extract_audio_duration_from_ffprobe(webm_info)
+                    else:
+                        kind = "video" if execution in ("client", "compat") else "audio"
+                except Exception:
+                    kind = "video" if execution in ("client", "compat") else "audio"
+            else:
                 kind = "video" if execution in ("client", "compat") else "audio"
         elif ext in _VIDEO_EXT_MIMES:
             kind = "video"
@@ -4129,7 +4454,7 @@ class WorkspaceToolExecutor:
                     "error": (
                         f"Unsupported media file extension '{ext}'. Supported: "
                         "images (.png/.jpg/.jpeg/.webp/.gif), "
-                        "audio (.mp3/.wav/.m4a/.webm/.ogg/.pcm/.flac/.aac/.opus), "
+                        "audio (.mp3/.wav/.m4a/.webm/.ogg/.pcm/.flac/.aac/.opus/.wma), "
                         "video (.mp4/.mov/.mkv/.webm/.avi/.m4v)."
                     )
                 },
@@ -4159,9 +4484,11 @@ class WorkspaceToolExecutor:
 
         if kind == "audio":
             transcoded_bytes: bytes | None = None
+            transcoded = False
             upload_name = target.name
             if ext in _AUDIO_TRANSCODE_EXTS:
                 transcoded_bytes, mime, upload_name = _transcode_audio_for_openai(target)
+                transcoded = True
             else:
                 mime = _AUDIO_EXT_MIMES[ext]
 
@@ -4185,7 +4512,7 @@ class WorkspaceToolExecutor:
                 block = {"type": "input_audio", "file_id": file_id}
                 if ext == ".pcm":
                     block["format"] = {"type": "audio/pcm", "sample_rate": sample_rate}
-                file_size = len(transcoded_bytes) if transcoded_bytes is not None else target.stat().st_size
+                file_size = len(transcoded_bytes) if transcoded_bytes is not None else target.lstat().st_size
                 res = {
                     "ok": True,
                     "kind": "audio",
@@ -4195,11 +4522,40 @@ class WorkspaceToolExecutor:
                     "execution": "server",
                     "file_id": file_id,
                 }
+                if transcoded:
+                    res["transcoded"] = True
                 if ext == ".pcm":
                     res["sample_rate"] = sample_rate
                 if clean_note:
                     res["note"] = clean_note
                 return res, [block]
+
+            if transcoded_bytes is None:
+                st = target.lstat()
+                _check_regular_stat(st, target.name)
+                raw_size = st.st_size
+                if raw_size == 0:
+                    raise ValueError(f"Audio file is empty: {rel}")
+                est_data_url_len = len(f"data:{mime};base64,") + ((raw_size + 2) // 3) * 4
+                if ext != ".pcm":
+                    needs_compress = (
+                        raw_size > MAX_INLINE_AUDIO_RAW_BYTES
+                        or est_data_url_len > MAX_INLINE_MEDIA_DATA_URL_CHARS
+                    )
+                    audio_dur = webm_audio_duration if ext == ".webm" else _probe_audio_duration(target)
+                    exceeds_duration = audio_dur is not None and audio_dur > MAX_INLINE_AUDIO_SECONDS
+                    if (needs_compress or exceeds_duration) and _find_media_binary("ffmpeg"):
+                        try:
+                            transcoded_bytes, mime, upload_name = _transcode_audio_for_openai(target)
+                            transcoded = True
+                        except RuntimeError:
+                            if not needs_compress:
+                                raise
+                if transcoded_bytes is None and est_data_url_len > MAX_INLINE_MEDIA_DATA_URL_CHARS:
+                    raise ValueError(
+                        f"Audio inline data URL exceeds OpenAI's 50 MiB limit ({est_data_url_len} > {MAX_INLINE_MEDIA_DATA_URL_CHARS} chars). "
+                        "Trim/compress the clip or use execution='server'."
+                    )
 
             raw = (
                 transcoded_bytes
@@ -4225,6 +4581,8 @@ class WorkspaceToolExecutor:
                 "bytes": len(raw),
                 "execution": "inline",
             }
+            if transcoded:
+                res["transcoded"] = True
             if ext == ".pcm":
                 res["sample_rate"] = sample_rate
             if clean_note:
@@ -4232,7 +4590,35 @@ class WorkspaceToolExecutor:
             return res, [block]
 
         # kind == "video"
-        if execution == "server":
+        if execution == "compat":
+            meta = webm_probe_meta or _probe_video_metadata(target)
+            parts = _extract_video_compat_parts(target, meta)
+            n_frames = sum(1 for p in parts if p.get("type") == "input_image")
+            has_audio_part = any(p.get("type") == "input_audio" for p in parts)
+            res = {
+                "ok": True,
+                "kind": "video",
+                "path": rel,
+                "execution": "compat",
+                "metadata": meta,
+                "frames_extracted": n_frames,
+                "audio_included": has_audio_part,
+            }
+            if clean_note:
+                res["note"] = clean_note
+            return res, parts
+
+        effective_execution = execution
+        if execution == "auto":
+            has_local_ff = bool(_find_media_binary("ffprobe") and _find_media_binary("ffmpeg"))
+            if session is not None and session.video_execution == "server":
+                effective_execution = "server"
+            elif has_local_ff:
+                effective_execution = "client"
+            else:
+                effective_execution = "server"
+
+        if effective_execution == "server":
             if session is not None and session.video_execution == "client":
                 return (
                     {
@@ -4244,6 +4630,11 @@ class WorkspaceToolExecutor:
                     [],
                 )
             if not base_url or not api_key:
+                if execution == "auto":
+                    raise ValueError(
+                        "Local ffprobe/ffmpeg binaries not found, and server video upload requires an active "
+                        "OpenAI Responses base_url and api_key."
+                    )
                 raise ValueError("Server video upload requires an active OpenAI Responses base_url and api_key.")
             mime = _VIDEO_EXT_MIMES[ext]
             uploaded = upload_openai_file(
@@ -4266,33 +4657,16 @@ class WorkspaceToolExecutor:
                 "kind": "video",
                 "path": rel,
                 "mime_type": mime,
-                "bytes": target.stat().st_size,
+                "bytes": target.lstat().st_size,
                 "execution": "server",
+                "execution_requested": execution,
                 "file_id": file_id,
             }
             if clean_note:
                 res["note"] = clean_note
             return res, [block]
 
-        if execution == "compat" or (execution == "auto" and session is not None and session.video_read_fallback):
-            meta = webm_probe_meta or _probe_video_metadata(target)
-            parts = _extract_video_compat_parts(target, meta)
-            n_frames = sum(1 for p in parts if p.get("type") == "input_image")
-            has_audio_part = any(p.get("type") == "input_audio" for p in parts)
-            res = {
-                "ok": True,
-                "kind": "video",
-                "path": rel,
-                "execution": "compat",
-                "metadata": meta,
-                "frames_extracted": n_frames,
-                "audio_included": has_audio_part,
-            }
-            if clean_note:
-                res["note"] = clean_note
-            return res, parts
-
-        # execution in ("client", "auto")
+        # effective_execution == "client"
         if session is not None and session.video_execution == "server":
             return (
                 {
@@ -4305,7 +4679,7 @@ class WorkspaceToolExecutor:
             )
         if not _find_media_binary("ffprobe") or not _find_media_binary("ffmpeg"):
             raise RuntimeError(
-                "Local ffprobe and ffmpeg binaries are required for client/auto video attachment. "
+                "Local ffprobe and ffmpeg binaries are required for client video attachment. "
                 "Install FFmpeg, set PHUKET_FFMPEG_DIR, or use execution='server'."
             )
         meta = webm_probe_meta or _probe_video_metadata(target)
@@ -4617,10 +4991,17 @@ def _dsh_endpoint(profile: SwarmProfile, model: str) -> tuple[str, str]:
 
 
 def _codex_sandbox_mode(mode: str, *, windows: bool | None = None) -> str:
-    if mode == "readonly":
-        return "read-only"
+    """Codex `--sandbox` value for a worker mode.
+
+    On Windows the Codex `read-only` / `workspace-write` sandboxes run under a
+    restricted token that blocks reading arbitrary drives (e.g. `D:\\...`) and
+    blocks the child `phuket-swarm` MCP server from writing Swarm state, so both
+    modes use `danger-full-access` there (read-only is enforced via the prompt).
+    """
     windows = os.name == "nt" if windows is None else windows
-    return "danger-full-access" if windows else "workspace-write"
+    if windows:
+        return "danger-full-access"
+    return "read-only" if mode == "readonly" else "workspace-write"
 
 
 def build_child_mcp_spec(
@@ -4727,8 +5108,23 @@ def build_dsh_overlay(
     if redactor.text(base) != base:
         raise ValueError("DSH base_url cannot contain a credential.")
     default_model_cfg: dict[str, Any] = {"provider": _DSH_PROVIDER, "model": model}
-    if effort and effort != "none":
+    # dsh-llm-pi-ai treats custom models without `reasoningEfforts` as non-reasoning and
+    # rejects every `reasoningEffort` (UNSUPPORTED_REASONING_EFFORT). DSH levels top out at
+    # "max", so the extended efforts ride the "max" level with their own wire value.
+    max_wire = "max"
+    if effort in ("ultra", "persistent"):
+        max_wire = effort
+        default_model_cfg["reasoningEffort"] = "max"
+    elif effort and effort != "none":
         default_model_cfg["reasoningEffort"] = effort
+    reasoning_efforts: dict[str, Any] = {
+        "off": None,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": max_wire,
+    }
     overlay: list[dict[str, Any]] = [
         {
             "id": "llm-pi-ai",
@@ -4740,7 +5136,14 @@ def build_dsh_overlay(
                         "apiKeyEnv": _DSH_KEY_ENV,
                         "api": api,
                         "baseURL": base,
-                        "models": [{"id": model, "name": model, "input": ["text", "image"]}],
+                        "models": [
+                            {
+                                "id": model,
+                                "name": model,
+                                "input": ["text", "image"],
+                                "reasoningEfforts": reasoning_efforts,
+                            }
+                        ],
                     }
                 }
             },
@@ -4785,6 +5188,7 @@ def prepare_cli_invocation(
     config_path: Path,
     redactor: Redactor,
     openai_websocket: bool = True,
+    cwd: str | Path | None = None,
 ):
     build_api_url(profile.base_url, profile.protocol, model)
     api_key = profile.api_key
@@ -4813,15 +5217,14 @@ def prepare_cli_invocation(
             cfg_file = Path(home) / "config.toml"
             with open(cfg_file, "x", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
                 f.write(toml_text)
-            argv = cmd + [
-                "exec",
-                "--skip-git-repo-check",
-                "--sandbox",
-                _codex_sandbox_mode(mode),
-                "-m",
-                model,
-                "-",
-            ]
+            sandbox_mode = _codex_sandbox_mode(mode)
+            argv = cmd + ["exec", "--skip-git-repo-check", "--trust", "--sandbox", sandbox_mode]
+            if cwd:
+                argv += ["-C", str(Path(cwd).resolve())]
+            if sandbox_mode != "danger-full-access":
+                # Sandboxed Codex (macOS/Linux) + its child MCP server must reach Swarm state.
+                argv += ["--add-dir", str(state_dir.resolve())]
+            argv += ["-m", model, "-"]
             yield argv, env, prompt
         return
 
@@ -4923,25 +5326,87 @@ def _git_repo_root(workspace: Path) -> Path | None:
     return None
 
 
-def _copy_workspace_tree(src: Path, dst: Path, state_dir: Path) -> None:
-    state_resolved = state_dir.resolve()
+def _is_link_or_reparse(entry: os.DirEntry) -> bool:
+    try:
+        if entry.is_symlink():
+            return True
+        if os.name == "nt":
+            attrs = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) or 0
+            if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+                return True
+    except OSError:
+        return True
+    return False
 
-    def _ignore(directory: str, names: list[str]) -> set[str]:
-        cur = Path(directory).resolve()
-        ignored: set[str] = set()
-        for n in names:
-            if n in IGNORED_DIRS or n == ".git":
-                ignored.add(n)
-                continue
-            child = (cur / n).resolve()
-            if child == state_resolved or state_resolved.is_relative_to(child) and child != src:
-                if child == state_resolved:
-                    ignored.add(n)
-            if child.is_relative_to(dst.resolve()):
-                ignored.add(n)
-        return ignored
 
-    shutil.copytree(src, dst, ignore=_ignore, symlinks=False)
+def _copy_workspace_tree(src: Path, dst: Path, state_dir: Path, *, workspace_mode: str = "share") -> None:
+    """Cancel-aware, size-capped copy of a non-git workspace.
+
+    Skips IGNORED_DIRS, the Swarm state dir, the destination itself, and every
+    symlink / Windows reparse point (junction loops). Exceeding
+    MAX_WORKSPACE_COPY_BYTES or MAX_WORKSPACE_COPY_FILES removes the partial
+    destination and raises ValueError.
+    """
+    src_path = Path(src).resolve()
+    dst_path = Path(dst).resolve()
+    state_resolved = Path(state_dir).resolve()
+    skip_keys = {os.path.normcase(str(dst_path)), os.path.normcase(str(state_resolved))}
+    max_bytes = MAX_WORKSPACE_COPY_BYTES
+    max_files = MAX_WORKSPACE_COPY_FILES
+    total_bytes = 0
+    total_files = 0
+
+    def _limit_error() -> ValueError:
+        return ValueError(
+            f"Cannot isolate non-git workspace '{src}' via workspace='{workspace_mode}': directory exceeds the "
+            f"{max_bytes // (1024 * 1024)} MiB / {max_files:,}-file copy limit. Use workspace='inherit' or "
+            "initialize Git for lightweight worktree isolation."
+        )
+
+    created = False
+    try:
+        dst_path.mkdir(parents=True, exist_ok=False)
+        created = True
+        stack: list[tuple[str, Path]] = [(str(src_path), dst_path)]
+        while stack:
+            _check_cancelled()
+            cur_src, cur_dst = stack.pop()
+            with os.scandir(cur_src) as it:
+                entries = list(it)
+            for entry in entries:
+                name = entry.name
+                if name in IGNORED_DIRS:
+                    continue
+                if _is_link_or_reparse(entry):
+                    continue
+                child_src = os.path.join(cur_src, name)
+                if os.path.normcase(child_src) in skip_keys:
+                    continue
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                    is_file = not is_dir and entry.is_file(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_dir:
+                    child_dst = cur_dst / name
+                    child_dst.mkdir(exist_ok=True)
+                    stack.append((child_src, child_dst))
+                elif is_file:
+                    _check_cancelled()
+                    try:
+                        size = entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+                    total_files += 1
+                    total_bytes += max(0, int(size))
+                    if total_files > max_files or total_bytes > max_bytes:
+                        raise _limit_error()
+                    shutil.copy2(child_src, cur_dst / name, follow_symlinks=False)
+                # sockets / devices / other special files are skipped
+    except BaseException:
+        if created and dst_path.exists():
+            shutil.rmtree(dst_path, onerror=_handle_readonly_remove)
+        raise
 
 
 def provision_member_workspace(
@@ -4976,8 +5441,10 @@ def provision_member_workspace(
             if proc.returncode == 0:
                 effective = (target / rel_sub).resolve() if str(rel_sub) != "." else target.resolve()
                 return effective, True, str(repo_root)
+            if target.exists():
+                shutil.rmtree(target, onerror=_handle_readonly_remove)
         # Fallback to isolated directory copy when not a git repo (or worktree fails, e.g., unborn HEAD)
-        _copy_workspace_tree(base, target, state_dir)
+        _copy_workspace_tree(base, target, state_dir, workspace_mode=workspace_mode)
         return target.resolve(), True, None
 
     if workspace_mode == "branch":
@@ -4988,7 +5455,9 @@ def provision_member_workspace(
                 _git_run(target, "checkout", "-B", branch_name)
                 effective = (target / rel_sub).resolve() if str(rel_sub) != "." else target.resolve()
                 return effective, True, None
-        _copy_workspace_tree(base, target, state_dir)
+            if target.exists():
+                shutil.rmtree(target, onerror=_handle_readonly_remove)
+        _copy_workspace_tree(base, target, state_dir, workspace_mode=workspace_mode)
         return target.resolve(), True, None
 
     raise ValueError(f"Invalid workspace mode: {workspace_mode}")
@@ -5753,7 +6222,7 @@ def _workspace_tools(enable_compaction: bool) -> list[dict[str, Any]]:
             "name": "attach_media",
             "description": (
                 "Attach a workspace image, audio, or video file to the conversation for direct multimodal inspection "
-                "(OpenAI Responses native audio/video with automatic compat fallback)."
+                "(OpenAI Responses native input_image, input_audio, and video_read; optional explicit 'compat' keyframe+audio mode)."
             ),
             "parameters": {
                 "type": "object",
@@ -5762,7 +6231,11 @@ def _workspace_tools(enable_compaction: bool) -> list[dict[str, Any]]:
                     "execution": {
                         "type": "string",
                         "enum": ["auto", "client", "server", "compat"],
-                        "description": "Execution mode (default 'auto'). 'client' registers local video_read; 'server' uploads to /v1/files; 'compat' extracts keyframes and audio.",
+                        "description": (
+                            "Execution mode (default 'auto'). 'auto' uses native video_read ('client' when local ffprobe+ffmpeg "
+                            "are available, otherwise 'server' via /v1/files) and inline input_audio; 'client' registers local "
+                            "video_read; 'server' uploads to /v1/files; 'compat' explicitly opts into keyframe+audio extraction."
+                        ),
                     },
                     "sample_rate": {
                         "type": "integer",
@@ -5910,6 +6383,7 @@ class SwarmRuntime:
         self._config_path = config_path
         self._is_child_mcp = os.environ.get("SWARM_CHILD_MCP", "").strip() == "1"
         self._lock = threading.Lock()
+        self._pending_adds: set[tuple[str, str]] = set()
         self._active_workers: dict[tuple[str, str], threading.Event] = {}
         self._worker_threads: dict[tuple[str, str], threading.Thread] = {}
         self._watched_swarms: dict[str, tuple[Path, int, tuple[int, int] | None]] = {}
@@ -6116,6 +6590,9 @@ class SwarmRuntime:
 
         if n is not None and (type(n) is not int or not 1 <= n <= MAX_FANOUT_WORKERS):
             raise ValueError(f"n must be an integer in [1, {MAX_FANOUT_WORKERS}].")
+        if isinstance(tasks, list) and len(tasks) == 0:
+            # Models often pass `tasks: []` as a default; treat it as a single-worker add.
+            tasks = None
         if tasks is not None:
             if not isinstance(tasks, list) or not tasks or not all(isinstance(t, str) and t.strip() for t in tasks):
                 raise ValueError("tasks must be a non-empty list of strings.")
@@ -6207,101 +6684,165 @@ class SwarmRuntime:
         now = time.time()
         added: list[dict[str, Any]] = []
         launch_queue: list[tuple[str, str, int]] = []
+        worker_names = [w for w, _ in worker_specs]
 
-        # Validate no duplicate names upfront and register atomically
+        def _dup_error(dup: str) -> ValueError:
+            return ValueError(f"Member '{dup}' already exists in swarm '{swarm_id}'. Choose a new name.")
+
+        # Phase 1 (short lock): initialize storage + reject names already on the roster.
         with _file_lock(store.lock_path):
             store._ensure_initialized_locked(workspace=str(base_ws), redactor=r)
             roster = _read_json_safe(store.roster_path, default={})
-            ch_map = _read_json_safe(store.channels_path, default={})
-            for wname, _ in worker_specs:
+            for wname in worker_names:
                 if wname in roster:
-                    raise ValueError(f"Member '{wname}' already exists in swarm '{swarm_id}'. Choose a new name.")
+                    raise _dup_error(wname)
 
-            for wname, wbrief in worker_specs:
-                eff_ws, is_managed, git_repo = provision_member_workspace(
-                    base_workspace=base_ws,
-                    workspace_mode=ws_mode,
-                    swarm_dir=store.dir,
-                    swarm_id=store.swarm_id,
-                    member=wname,
-                    state_dir=self.state_dir,
-                )
-                for ch in sub_channels:
-                    if ch not in ch_map:
-                        ch_map[ch] = {
-                            "name": ch,
-                            "topic": "",
-                            "creator": caller,
-                            "archived": False,
-                            "subscribers": [],
-                            "created_at": now,
-                        }
-                    if wname not in ch_map[ch]["subscribers"]:
-                        ch_map[ch]["subscribers"].append(wname)
+        # Reserve names in-process so concurrent adds never provision the same managed dir.
+        reserve_keys = [(store.swarm_id, w) for w in worker_names]
+        with self._lock:
+            for key in reserve_keys:
+                if key in self._pending_adds:
+                    raise _dup_error(key[1])
+            self._pending_adds.update(reserve_keys)
 
-                # Create initial session snapshot (with forked history if requested, zeroed usage counters!)
-                session = SwarmSession(
-                    session_id=f"{store.swarm_id}-{wname}",
-                    swarm_id=store.swarm_id,
-                    member=wname,
-                    cwd=str(eff_ws),
-                    mode=exec_mode,
-                    reasoning_effort=target_profile.reasoning_effort,
-                    model=target_model,
-                    profile=target_profile.id,
-                    protocol=target_profile.protocol,
-                    max_context_tokens=min(target_profile.max_context_tokens, cfg.max_context_tokens),
-                    input_history=copy.deepcopy(forked_history) if forked_history is not None else [],
-                    video_registry=copy.deepcopy(forked_video_registry),
-                    video_execution=forked_video_execution,
-                    video_read_fallback=forked_video_fallback,
-                )
-                if fork_source and session.input_history:
-                    session.input_history.append(
-                        {
-                            "role": "developer",
-                            "content": (
-                                f"Forked context from '{fork_source}'. You are now @{wname} "
-                                f"working in `{eff_ws}` (mode={exec_mode}, workspace={ws_mode}). "
-                                "Focus strictly on your newly assigned brief."
-                            ),
-                        }
+        provisioned: list[tuple[str, Path, bool, str | None]] = []
+
+        def _cleanup_provisioned(items: list[tuple[str, Path, bool, str | None]]) -> None:
+            for p_name, _p_ws, p_managed, p_repo in items:
+                if not p_managed:
+                    continue
+                try:
+                    cleanup_member_workspace(
+                        swarm_dir=store.dir,
+                        member=p_name,
+                        workspace_mode=ws_mode,
+                        git_source_repo=p_repo,
                     )
-                store.save_session(session)
+                except Exception:
+                    pass
 
-                initial_state = "queued" if self._is_child_mcp else "working"
-                entry = {
-                    "name": wname,
-                    "model": target_model,
-                    "profile": target_profile.id,
-                    "runtime": target_runtime,
-                    "state": initial_state,
-                    "workspace_mode": ws_mode,
-                    "workspace_path": str(eff_ws),
-                    "channels": list(sub_channels),
-                    "parent": caller,
-                    "forked_from": fork_source,
-                    "parked_on": None,
-                    "parked_since": None,
-                    "last_read_seq": 0,
-                    "last_post_seq": 0,
-                    "last_post_at": None,
-                    "error": None,
-                    "created_at": now,
-                    "updated_at": now,
-                    "usage": {"input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0},
-                    "mode": exec_mode,
-                    "owner_pid": None if self._is_child_mcp else os.getpid(),
-                    "managed_workspace": is_managed,
-                    "git_source_repo": git_repo,
-                }
-                roster[wname] = entry
-                added.append(store.public_member(entry))
-                launch_queue.append((wname, wbrief, 0))
+        try:
+            # Phase 2 (NO lock): provision workspaces (git worktree/clone or capped copy).
+            try:
+                for wname in worker_names:
+                    eff_ws, is_managed, git_repo = provision_member_workspace(
+                        base_workspace=base_ws,
+                        workspace_mode=ws_mode,
+                        swarm_dir=store.dir,
+                        swarm_id=store.swarm_id,
+                        member=wname,
+                        state_dir=self.state_dir,
+                    )
+                    provisioned.append((wname, eff_ws, is_managed, git_repo))
+            except BaseException:
+                _cleanup_provisioned(provisioned)
+                raise
 
-            _write_json_atomic(store.channels_path, ch_map)
-            _write_json_atomic(store.roster_path, roster)
-            store._touch_meta_locked(workspace=str(base_ws), redactor=r)
+            # Phase 3 (short lock): re-verify names, then register sessions/channels/roster.
+            raced: str | None = None
+            with _file_lock(store.lock_path):
+                roster = _read_json_safe(store.roster_path, default={})
+                ch_map = _read_json_safe(store.channels_path, default={})
+                for wname in worker_names:
+                    if wname in roster:
+                        raced = wname
+                        break
+                if raced is None:
+                    briefs = dict(worker_specs)
+                    for wname, eff_ws, is_managed, git_repo in provisioned:
+                        wbrief = briefs[wname]
+                        for ch in sub_channels:
+                            if ch not in ch_map:
+                                ch_map[ch] = {
+                                    "name": ch,
+                                    "topic": "",
+                                    "creator": caller,
+                                    "archived": False,
+                                    "subscribers": [],
+                                    "created_at": now,
+                                }
+                            if wname not in ch_map[ch]["subscribers"]:
+                                ch_map[ch]["subscribers"].append(wname)
+
+                        # Initial session snapshot (forked history if requested, zeroed usage counters!).
+                        # Saved before the roster entry becomes visible so queued pickers always find it.
+                        session = SwarmSession(
+                            session_id=f"{store.swarm_id}-{wname}",
+                            swarm_id=store.swarm_id,
+                            member=wname,
+                            cwd=str(eff_ws),
+                            mode=exec_mode,
+                            reasoning_effort=target_profile.reasoning_effort,
+                            model=target_model,
+                            profile=target_profile.id,
+                            protocol=target_profile.protocol,
+                            max_context_tokens=min(target_profile.max_context_tokens, cfg.max_context_tokens),
+                            input_history=copy.deepcopy(forked_history) if forked_history is not None else [],
+                            video_registry=copy.deepcopy(forked_video_registry),
+                            video_execution=forked_video_execution,
+                            video_read_fallback=forked_video_fallback,
+                        )
+                        if fork_source and session.input_history:
+                            session.input_history.append(
+                                {
+                                    "role": "developer",
+                                    "content": (
+                                        f"Forked context from '{fork_source}'. You are now @{wname} "
+                                        f"working in `{eff_ws}` (mode={exec_mode}, workspace={ws_mode}). "
+                                        "Focus strictly on your newly assigned brief."
+                                    ),
+                                }
+                            )
+                        store.save_session(session)
+
+                        initial_state = "queued" if self._is_child_mcp else "working"
+                        entry = {
+                            "name": wname,
+                            "model": target_model,
+                            "profile": target_profile.id,
+                            "runtime": target_runtime,
+                            "state": initial_state,
+                            "workspace_mode": ws_mode,
+                            "workspace_path": str(eff_ws),
+                            "channels": list(sub_channels),
+                            "parent": caller,
+                            "forked_from": fork_source,
+                            "parked_on": None,
+                            "parked_since": None,
+                            "last_read_seq": 0,
+                            "last_post_seq": 0,
+                            "last_post_at": None,
+                            "error": None,
+                            "created_at": now,
+                            "updated_at": now,
+                            "usage": {"input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0},
+                            "mode": exec_mode,
+                            "owner_pid": None if self._is_child_mcp else os.getpid(),
+                            "managed_workspace": is_managed,
+                            "git_source_repo": git_repo,
+                        }
+                        roster[wname] = entry
+                        added.append(store.public_member(entry))
+                        launch_queue.append((wname, wbrief, 0))
+
+                    _write_json_atomic(store.channels_path, ch_map)
+                    _write_json_atomic(store.roster_path, roster)
+                    store._touch_meta_locked(workspace=str(base_ws), redactor=r)
+
+            if raced is not None:
+                # Another process registered one of these names meanwhile. Clean up (outside the
+                # lock) every workspace we provisioned, except a raced name's managed dir, which
+                # now belongs to the winning registration.
+                raced_names = set()
+                cur = store.get_roster()
+                for wname in worker_names:
+                    if wname in cur:
+                        raced_names.add(wname)
+                _cleanup_provisioned([p for p in provisioned if p[0] not in raced_names])
+                raise _dup_error(raced)
+        finally:
+            with self._lock:
+                self._pending_adds.difference_update(reserve_keys)
 
         # Post public briefs on the shared board (one per worker)
         head_seq = 0
@@ -6911,81 +7452,6 @@ class SwarmRuntime:
             + custom
         )
 
-    def _fallback_auto_videos_to_compat(
-        self,
-        session: SwarmSession,
-        executor: WorkspaceToolExecutor,
-        logger: Callable[[str], None],
-    ) -> int:
-        """Convert active execution='auto' client input_video_reference blocks to compat keyframes + audio."""
-        auto_video_ids: list[str] = []
-        for item in session.input_history:
-            if item.get("role") != "user" or not isinstance(item.get("content"), list):
-                continue
-            for block in item["content"]:
-                if not isinstance(block, dict) or block.get("type") != "input_video_reference":
-                    continue
-                if block.get("execution") == "server":
-                    return 0
-                vid = block.get("video_id")
-                reg = session.video_registry.get(vid) if isinstance(vid, str) else None
-                if not isinstance(reg, dict) or reg.get("execution_requested") != "auto":
-                    return 0
-                if vid not in auto_video_ids:
-                    auto_video_ids.append(vid)
-
-        if not auto_video_ids:
-            return 0
-
-        compat_map: dict[str, tuple[str, list[dict[str, Any]]]] = {}
-        for vid in auto_video_ids:
-            reg = session.video_registry[vid]
-            raw_ref = str(reg.get("rel") or reg.get("path") or "")
-            target = executor._resolve_regular_file(raw_ref)
-            meta = reg.get("metadata") if isinstance(reg.get("metadata"), dict) else _probe_video_metadata(target)
-            reg["metadata"] = meta
-            parts = _extract_video_compat_parts(target, meta)
-            compat_map[vid] = (str(reg.get("rel") or target.name), parts)
-
-        rewritten = 0
-        for item in session.input_history:
-            if item.get("role") != "user" or not isinstance(item.get("content"), list):
-                continue
-            new_content: list[dict[str, Any]] = []
-            changed = False
-            for block in item["content"]:
-                if (
-                    isinstance(block, dict)
-                    and block.get("type") == "input_video_reference"
-                    and isinstance(block.get("video_id"), str)
-                    and block["video_id"] in compat_map
-                ):
-                    rel, parts = compat_map[block["video_id"]]
-                    new_content.append(
-                        {
-                            "type": "input_text",
-                            "text": (
-                                f"[Auto compat fallback for '{rel}': upstream endpoint rejected native video_read; "
-                                "providing extracted keyframes and audio track instead]"
-                            ),
-                        }
-                    )
-                    new_content.extend(copy.deepcopy(parts))
-                    rewritten += 1
-                    changed = True
-                else:
-                    new_content.append(block)
-            if changed:
-                item["content"] = new_content
-
-        if rewritten > 0:
-            session.video_read_fallback = True
-            session.video_execution = None
-            session.last_input_tokens = 0
-            session.last_input_history_len = 0
-            logger(f"VIDEO FALLBACK converted {rewritten} auto video reference(s) to compat frames+audio")
-        return rewritten
-
     def _run_native_worker_turn(
         self,
         store: SwarmStore,
@@ -7092,12 +7558,11 @@ class SwarmRuntime:
                 _check_cancelled()
                 step += 1
 
-                # Auto-compact before LLM call if above trigger threshold; retry on context length,
-                # non-audio Codex pool route, or unsupported video_read tool (auto-compat fallback).
+                # Auto-compact before LLM call if above trigger threshold; retry on context length
+                # or non-audio Codex pool route.
                 resp: dict[str, Any] | None = None
                 compacted_for_step = False
                 audio_route_retries = 0
-                video_fallback_attempted = False
                 while True:
                     est = estimate_session_context_tokens(session)
                     limit = session.max_context_tokens
@@ -7129,7 +7594,6 @@ class SwarmRuntime:
                     if (
                         session.protocol == "openai-responses"
                         and session.video_execution in ("client", "server")
-                        and not session.video_read_fallback
                         and not any(t.get("type") == "video_read" for t in step_tools)
                     ):
                         step_tools.append({"type": "video_read", "execution": session.video_execution})
@@ -7181,21 +7645,14 @@ class SwarmRuntime:
                             f"STEP {step} upstream route rejected audio input; rotating prompt_cache_key "
                             f"(retry {audio_route_retries}/2)"
                         )
-                    except _VideoReadUnsupportedError:
-                        if video_fallback_attempted:
-                            raise
-                        video_fallback_attempted = True
-                        rewritten = self._fallback_auto_videos_to_compat(session, executor, logger)
-                        if not rewritten:
-                            raise RuntimeError(
-                                f"Upstream endpoint rejected tool type 'video_read' and active video used explicit "
-                                f"execution='{session.video_execution or 'client'}' (auto-compat fallback only applies to execution='auto')."
-                            ) from None
-                        store.save_session(session)
-                        logger(
-                            f"STEP {step} upstream rejected video_read; converted {rewritten} auto video(s) "
-                            "to compat frames+audio and retrying"
-                        )
+                    except _VideoReadUnsupportedError as exc:
+                        exec_mode = session.video_execution or "client"
+                        raise RuntimeError(
+                            f"Upstream endpoint does not support native OpenAI Responses tool type 'video_read' "
+                            f"(execution='{exec_mode}'): {exc}. "
+                            "Use an endpoint/model supporting native video_read, or explicitly opt into "
+                            "attach_media(..., execution='compat') for keyframe+audio extraction."
+                        ) from None
 
                 assert resp is not None
                 _check_cancelled()
@@ -7715,11 +8172,18 @@ class SwarmRuntime:
         )
         effort = prof.reasoning_effort
         dev = self._build_worker_developer_prompt(store, entry, cfg, is_external_cli=True)
+        readonly_notice = ""
+        if runtime == "codex" and mode == "readonly":
+            readonly_notice = (
+                "STRICT READ-ONLY MODE: Do NOT create, edit, delete, or modify any workspace files; "
+                "only read/search files and call phuket-swarm MCP tools.\n"
+            )
         prompt = (
             f"{dev}\n"
             f"NOTE: The `phuket-swarm` MCP server is connected for you with SWARM_ID={store.swarm_id} and SWARM_MEMBER={member}.\n"
             f"Use its `read_board`, `post_message`, and `swarm` tools directly.\n"
-            f"When done, call `post_message` with `@{parent} [done] <concise summary>` and exit immediately without calling `swarm_wait` to park.\n\n"
+            f"When done, call `post_message` with `@{parent} [done] <concise summary>` and exit immediately without calling `swarm_wait` to park.\n"
+            f"{readonly_notice}\n"
             f"{trigger_prompt}"
         )
         logger(f"=== EXTERNAL CLI TURN member={member} runtime={runtime} model={mdl} cwd={ws_path} ===")
@@ -7737,6 +8201,7 @@ class SwarmRuntime:
             config_path=self.config_path,
             redactor=r,
             openai_websocket=responses_transport_mode(cfg) == "websocket",
+            cwd=ws_path,
         ) as (argv, env, stdin_text):
             popen_kwargs: dict[str, Any] = {
                 "cwd": ws_path,

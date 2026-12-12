@@ -74,6 +74,22 @@ jobs:
         run: npm run dist:mac
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: Verify bundled static ffmpeg and ffprobe resources
+        run: |
+          $bins = if ($IsWindows) {
+            'release/win-unpacked/resources/bin/ffmpeg.exe',
+            'release/win-unpacked/resources/bin/ffprobe.exe'
+          } else {
+            'release/mac-arm64/Phuket Agent.app/Contents/Resources/bin/ffmpeg',
+            'release/mac-arm64/Phuket Agent.app/Contents/Resources/bin/ffprobe',
+            'release/mac/Phuket Agent.app/Contents/Resources/bin/ffmpeg',
+            'release/mac/Phuket Agent.app/Contents/Resources/bin/ffprobe'
+          }
+          foreach ($b in $bins) {
+            if (!(Test-Path -LiteralPath $b -PathType Leaf) -or (Get-Item -LiteralPath $b).Length -le 1048576) {
+              throw "Missing or invalid bundled media binary: $b"
+            }
+          }
       - name: Verify ad-hoc signatures on both architectures
         if: runner.os == 'macOS'
         shell: bash

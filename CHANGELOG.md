@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.0.3
+
+- **蜂群运行器可靠性修复**：修正 DeepSeek Harness（`llm-pi-ai`）`reasoningEfforts` 档位映射（`low`/`medium`/`high`/`xhigh`/`max`/`ultra`/`persistent`）；修复 Codex 运行器在 Windows 下的沙箱策略以及 `--trust` / `-C` / `--add-dir` 参数传递；工作区供给改为无锁执行，非 Git 目录复制新增 512 MiB / 25,000 文件上限保护并跳过符号链接与目录联接（junction），文件锁改为按路径可重入的 `_file_lock`，并支持 `tasks=[]`。
+- **纯官方原生音频/视频细节完善**：新增 `.wma` 支持与 `.webm` 流探测；超大或超长内联音频自动压缩（`-t 1195`）；严格遵循官方原生 `execution="auto"` 语义。
+- **跨平台自包含静态 `ffmpeg 6.1.1` + `ffprobe`**：Windows x64 与 macOS arm64/x64 安装包内置静态 `ffmpeg`/`ffprobe`（`resources/bin/`，由 `scripts/fetch-ffmpeg.mjs` 拉取并通过 `extraResources` 打包），`swarm.json` 新增 `ffmpeg_dir`，媒体工具优先使用内置二进制再回退到系统 PATH。
+
 ## v2.0.2
 
 - **原生 OpenAI 2026-12-11 Responses API 音频与视频理解（纯标准库 `swarm/swarm_engine.py`）**：新增工作区工具 `attach_media`，完整支持原生音频输入（`input_audio` 内联 Data URL / PCM / `/v1/files` 上传引用）与原生视频理解（`video_read` `client` + `server` 双模式、`input_video_reference`、`video_metadata_call*`、`video_read_call*` 工具往返）。

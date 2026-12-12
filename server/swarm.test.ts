@@ -23,6 +23,7 @@ import { createApp } from './app.js';
 import { legacyPaths, swarmPaths, swarmStateDir } from './configFiles.js';
 import { AgentDb } from './db.js';
 import { DshJsExpr, dshPatch } from './dshYaml.js';
+import { renderSwarmConfigFile } from './swarmClients.js';
 import { refreshSwarmModels, testSwarm } from './swarmManager.js';
 import { switchDbPath } from './switchBridge.js';
 import { isolate } from './test/fixtures.js';
@@ -929,6 +930,25 @@ test('refreshSwarmModels supports gemini-native /v1beta/models fallback to /v1/m
     assert.equal(res.status.config.profiles[0].model, 'gemini-2.5-pro');
     assert.ok(!JSON.stringify(res).includes(geminiKey));
   } finally {
+    db.close();
+  }
+});
+
+test('renderSwarmConfigFile includes ffmpeg_dir when PHUKET_FFMPEG_DIR contains media binaries', async t => {
+  isolate(t);
+  const db = new AgentDb();
+  const prevEnv = process.env.PHUKET_FFMPEG_DIR;
+  const binDir = path.join(path.dirname(swarmPaths().runtimeConfig), 'bundled-bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  const exe = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+  fs.writeFileSync(path.join(binDir, exe), 'MZ');
+  try {
+    process.env.PHUKET_FFMPEG_DIR = binDir;
+    const parsed = JSON.parse(renderSwarmConfigFile(db.get('swarm')));
+    assert.equal(parsed.ffmpeg_dir, path.resolve(binDir));
+  } finally {
+    if (prevEnv === undefined) delete process.env.PHUKET_FFMPEG_DIR;
+    else process.env.PHUKET_FFMPEG_DIR = prevEnv;
     db.close();
   }
 });
