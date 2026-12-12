@@ -60,7 +60,7 @@ const TARGETS = {
       },
       {
         filename: 'ffprobe',
-        url: 'https://registry.npmjs.org/@ffprobe-installer/darwin-x64/-/darwin-x64-5.0.1.tgz',
+        url: 'https://registry.npmjs.org/@ffprobe-installer/darwin-x64/-/darwin-x64-5.1.0.tgz',
         tarEntry: 'package/ffprobe',
       },
     ],
